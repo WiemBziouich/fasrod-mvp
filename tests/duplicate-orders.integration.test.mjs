@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync, spawn } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -97,60 +97,47 @@ async function waitForServer(url, child, getOutput) {
 }
 
 async function stopServer(child) {
-  if (child.exitCode !== null) return;
-  const closed = new Promise((resolveClose) => child.once("close", resolveClose));
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `Stop-Process -Id ${Number(child.pid)} -Force -ErrorAction SilentlyContinue`,
-    ],
-    { stdio: "ignore" }
-  );
-  await Promise.race([
-    closed,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Next.js test server did not stop.")), 10_000)
-    ),
-  ]);
+  if (child.exitCode === null && child.signalCode === null) {
+    const closed = new Promise((resolveClose) => child.once("close", resolveClose));
+    child.kill("SIGTERM");
+    let timeout;
+    try {
+      await Promise.race([
+        closed,
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error("Next.js test server did not stop.")),
+            10_000
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
   await new Promise((resolveWait) => setTimeout(resolveWait, 500));
 }
 
-test("remote migration rejects local URLs and unconfirmed hosts before connecting", () => {
+test("retired Turso migration script refuses to run without connecting", () => {
   const secret = "synthetic-only-token";
-  const localUrl = "file:data/orders.db";
-  const localAttempt = spawnSync(
+  const remoteUrl = "https://retired.example.invalid";
+  const attempt = spawnSync(
     process.execPath,
     [tursoMigration],
     {
       env: safeEnvironment({
-        TURSO_DATABASE_URL: localUrl,
+        TURSO_DATABASE_URL: remoteUrl,
         TURSO_AUTH_TOKEN: secret,
-        TURSO_MIGRATION_EXPECTED_HOST: "preproduction.example",
+        TURSO_MIGRATION_EXPECTED_HOST: "retired.example.invalid",
       }),
       encoding: "utf8",
     }
   );
-  const localOutput = `${localAttempt.stdout}${localAttempt.stderr}`;
-  assert.equal(localAttempt.status, 1);
-  assert.match(localOutput, /Refusing a file URL/);
-  assert.doesNotMatch(localOutput, new RegExp(secret));
-  assert.equal(localOutput.includes(localUrl), false);
-
-  const mismatchAttempt = spawnSync(process.execPath, [tursoMigration], {
-    env: safeEnvironment({
-      TURSO_DATABASE_URL: "libsql://preproduction.example",
-      TURSO_AUTH_TOKEN: secret,
-      TURSO_MIGRATION_EXPECTED_HOST: "different.example",
-    }),
-    encoding: "utf8",
-  });
-  const mismatchOutput = `${mismatchAttempt.stdout}${mismatchAttempt.stderr}`;
-  assert.equal(mismatchAttempt.status, 1);
-  assert.match(mismatchOutput, /does not exactly match/);
-  assert.doesNotMatch(mismatchOutput, new RegExp(secret));
+  const output = `${attempt.stdout}${attempt.stderr}`;
+  assert.equal(attempt.status, 1);
+  assert.match(output, /Retired.*disabled.*cannot connect/i);
+  assert.doesNotMatch(output, new RegExp(secret));
+  assert.equal(output.includes(remoteUrl), false);
 });
 
 test(
