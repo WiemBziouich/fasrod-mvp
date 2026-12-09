@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { isIP } from "node:net";
@@ -8,9 +9,129 @@ import * as foundation from "./migrations/0001_central_order_foundation.mjs";
 import * as archival from "./migrations/0002_order_archival.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const MIGRATIONS = [baseline, foundation, archival];
+const MIGRATION_DIRECTORY = resolve(SCRIPT_DIR, "migrations");
+const MIGRATION_REGISTRY = new Map([
+  ["0000_baseline.mjs", baseline],
+  ["0001_central_order_foundation.mjs", foundation],
+  ["0002_order_archival.mjs", archival],
+]);
+const MIGRATIONS = discoverMigrations(
+  MIGRATION_DIRECTORY,
+  MIGRATION_REGISTRY
+);
 const BASELINE_VERSION = baseline.version;
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export function discoverMigrations(directory, registry) {
+  if (!(registry instanceof Map)) {
+    throw new Error("Migration registry must be a Map keyed by migration filename.");
+  }
+  const entries = readdirSync(directory, { withFileTypes: true });
+  const parsedEntries = entries.map((entry) => {
+    if (!entry.isFile()) {
+      throw new Error(`Unexpected non-file entry in migration directory: ${entry.name}.`);
+    }
+    const match = /^(\d{4})_([a-z][a-z0-9_]*)\.mjs$/.exec(entry.name);
+    if (!match) {
+      throw new Error(`Invalid migration filename: ${entry.name}.`);
+    }
+    return {
+      filename: entry.name,
+      versionFromFilename: Number(match[1]),
+      nameFromFilename: `${match[1]}_${match[2]}`,
+    };
+  });
+
+  const filenameVersions = new Map();
+  for (const entry of parsedEntries) {
+    const previous = filenameVersions.get(entry.versionFromFilename);
+    if (previous) {
+      throw new Error(
+        `Duplicate migration version ${entry.versionFromFilename} in ${previous} and ${entry.filename}.`
+      );
+    }
+    filenameVersions.set(entry.versionFromFilename, entry.filename);
+  }
+
+  const discovered = parsedEntries.map((entry) => {
+    const migration = registry.get(entry.filename);
+    if (!migration) {
+      throw new Error(`Unregistered migration file: ${entry.filename}.`);
+    }
+    if (
+      !Number.isSafeInteger(migration.version) ||
+      migration.version < 0 ||
+      migration.version > 9999
+    ) {
+      throw new Error(
+        `${entry.filename}: metadata version must be an integer from 0 to 9999.`
+      );
+    }
+    if (
+      typeof migration.name !== "string" ||
+      !/^\d{4}_[a-z][a-z0-9_]*$/.test(migration.name)
+    ) {
+      throw new Error(`${entry.filename}: metadata name is invalid.`);
+    }
+    if (
+      migration.version !== entry.versionFromFilename ||
+      migration.name !== entry.nameFromFilename
+    ) {
+      throw new Error(
+        `${entry.filename}: filename version/name does not match migration metadata (${String(migration.version)}_${String(migration.name)}).`
+      );
+    }
+    if (
+      typeof migration.description !== "string" ||
+      !migration.description.trim() ||
+      typeof migration.baseline !== "boolean" ||
+      !Array.isArray(migration.planSql) ||
+      !migration.planSql.every((statement) => typeof statement === "string")
+    ) {
+      throw new Error(`${entry.filename}: migration metadata is incomplete or invalid.`);
+    }
+    return migration;
+  });
+
+  const registeredFiles = new Set(registry.keys());
+  const discoveredFiles = new Set(parsedEntries.map((entry) => entry.filename));
+  const missingFiles = [...registeredFiles].filter(
+    (filename) => !discoveredFiles.has(filename)
+  );
+  if (missingFiles.length) {
+    throw new Error(
+      `Registered migration file(s) are missing: ${missingFiles.sort().join(", ")}.`
+    );
+  }
+
+  discovered.sort((left, right) => left.version - right.version);
+  const names = new Set();
+  for (let index = 0; index < discovered.length; index += 1) {
+    const migration = discovered[index];
+    if (names.has(migration.name)) {
+      throw new Error(`Duplicate migration name: ${migration.name}.`);
+    }
+    names.add(migration.name);
+    if (migration.version !== index) {
+      throw new Error(
+        `Migration sequence must be contiguous from 0000; expected version ${index}, found ${migration.version}.`
+      );
+    }
+    if (migration.baseline !== (migration.version === 0)) {
+      throw new Error(
+        `${migration.name}: only version 0000 may be marked as the baseline.`
+      );
+    }
+  }
+  if (!discovered.length || discovered[0].version !== 0) {
+    throw new Error("Migration set must contain the 0000 baseline.");
+  }
+  return discovered;
+}
+
+function assertMigrationDirectoryIsCurrent() {
+  discoverMigrations(MIGRATION_DIRECTORY, MIGRATION_REGISTRY);
+}
 
 function quoteIdentifier(identifier) {
   if (!IDENTIFIER.test(identifier)) {
@@ -706,6 +827,7 @@ async function migrationChecksum(migration) {
 }
 
 export async function getMigrationStatus(db) {
+  assertMigrationDirectoryIsCurrent();
   const rows = await getLedger(db);
   const byVersion = new Map(
     (rows ?? []).map((row) => [Number(row.version), row])
@@ -1140,6 +1262,7 @@ export async function verifyOrderArchival(db) {
 }
 
 export async function applyPendingMigrations(db, options = {}) {
+  assertMigrationDirectoryIsCurrent();
   const initialRows = await getLedger(db);
   const status = await getMigrationStatus(db);
   assertMigrationLedger(status);
@@ -1222,6 +1345,7 @@ export async function applyPendingMigrations(db, options = {}) {
 }
 
 export async function verifyDatabase(db) {
+  assertMigrationDirectoryIsCurrent();
   const tables = await getTables(db);
   if (!tables.has("schema_migrations")) {
     throw new Error("No migration ledger exists; baseline has not been applied.");
@@ -1261,6 +1385,7 @@ export async function verifyDatabase(db) {
 }
 
 export async function checkDatabaseReadOnly(db) {
+  assertMigrationDirectoryIsCurrent();
   return inReadTransaction(db, async (tx) => {
     const errors = [];
     try {
@@ -1350,6 +1475,7 @@ export async function checkDatabaseReadOnly(db) {
 }
 
 export function migrationPlan() {
+  assertMigrationDirectoryIsCurrent();
   return MIGRATIONS.map((migration) => ({
     version: migration.version,
     name: migration.name,

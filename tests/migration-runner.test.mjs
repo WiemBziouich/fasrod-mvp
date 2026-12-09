@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { createClient } from "@libsql/client";
 import {
@@ -8,6 +11,7 @@ import {
   checkDatabaseReadOnly,
   confirmRemoteTarget,
   currentDataFingerprints,
+  discoverMigrations,
   getMigrationStatus,
   migrationChecksum,
   migrationPlan,
@@ -16,11 +20,28 @@ import {
   verifyDatabase,
   verifyOrderArchival,
 } from "../scripts/migration-runner.mjs";
+import * as foundation from "../scripts/migrations/0001_central_order_foundation.mjs";
+import * as archival from "../scripts/migrations/0002_order_archival.mjs";
 import {
   expectedTables,
   ledgerSql,
 } from "../scripts/migrations/0000_baseline.mjs";
 import * as baseline from "../scripts/migrations/0000_baseline.mjs";
+
+const registeredMigrations = new Map([
+  ["0000_baseline.mjs", baseline],
+  ["0001_central_order_foundation.mjs", foundation],
+  ["0002_order_archival.mjs", archival],
+]);
+
+async function createMigrationDirectory(t, filenames) {
+  const directory = await mkdtemp(resolve(tmpdir(), "fasrod-migration-discovery-"));
+  t.after(async () => rm(directory, { recursive: true, force: true }));
+  for (const filename of filenames) {
+    await writeFile(resolve(directory, filename), "// synthetic migration file\n");
+  }
+  return directory;
+}
 
 async function createSyntheticDatabase(t, {
   omitTable = null,
@@ -214,6 +235,124 @@ async function createSyntheticDatabase(t, {
   });
   return db;
 }
+
+test("migration discovery validates and deterministically sorts registered files", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0002_order_archival.mjs",
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+  ]);
+  const discovered = discoverMigrations(directory, registeredMigrations);
+  assert.deepEqual(
+    discovered.map((migration) => [migration.version, migration.name]),
+    [
+      [0, "0000_baseline"],
+      [1, "0001_central_order_foundation"],
+      [2, "0002_order_archival"],
+    ]
+  );
+  assert.deepEqual(
+    discoverMigrations(directory, registeredMigrations).map((migration) => migration.name),
+    discovered.map((migration) => migration.name)
+  );
+});
+
+test("migration discovery refuses files not registered by the runner", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0002_order_archival.mjs",
+    "0003_unregistered.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(directory, registeredMigrations),
+    /Unregistered migration file: 0003_unregistered\.mjs/
+  );
+});
+
+test("migration discovery rejects duplicate versions and invalid filenames", async (t) => {
+  const duplicateDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0001_alternate_foundation.mjs",
+    "0002_order_archival.mjs",
+  ]);
+  const alternate = {
+    ...foundation,
+    name: "alternate_foundation",
+  };
+  const duplicateRegistry = new Map(registeredMigrations);
+  duplicateRegistry.set("0001_alternate_foundation.mjs", alternate);
+  assert.throws(
+    () => discoverMigrations(duplicateDirectory, duplicateRegistry),
+    /Duplicate migration version 1/
+  );
+
+  const invalidDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "not-a-migration.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(invalidDirectory, registeredMigrations),
+    /Invalid migration filename: not-a-migration\.mjs/
+  );
+});
+
+test("migration discovery rejects version/name metadata mismatches and missing registered files", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0002_order_archival.mjs",
+  ]);
+  const wrongVersion = new Map(registeredMigrations);
+  wrongVersion.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    version: 3,
+  });
+  assert.throws(
+    () => discoverMigrations(directory, wrongVersion),
+    /filename version\/name does not match migration metadata/
+  );
+
+  const wrongName = new Map(registeredMigrations);
+  wrongName.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    name: "0001_different_name",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, wrongName),
+    /filename version\/name does not match migration metadata/
+  );
+
+  const invalidVersion = new Map(registeredMigrations);
+  invalidVersion.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    version: "1",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, invalidVersion),
+    /metadata version must be an integer/
+  );
+
+  const invalidMetadata = new Map(registeredMigrations);
+  invalidMetadata.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    description: " ",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, invalidMetadata),
+    /metadata is incomplete or invalid/
+  );
+
+  const missingDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(missingDirectory, registeredMigrations),
+    /Registered migration file\(s\) are missing: 0002_order_archival\.mjs/
+  );
+});
 
 function createReadOnlyClientSpy(db) {
   const operations = [];
