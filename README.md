@@ -30,12 +30,11 @@ Production : `npm run build && npm start` sur un VPS (le dossier `data/` doit ê
   de leur import Navex, puis 30 jours supplémentaires.
 
 ## Ordre d'affichage des produits
-Avant de déployer le code qui utilise l'ordre personnalisé, ajoutez la colonne aux bases
-SQLite/Turso. La migration `scripts/migrate-product-sort-order.sql` contient deux instructions
-à exécuter **une par une** dans la console SQL de Turso : d'abord l'ajout de
-`products.sort_order`, puis l'attribution des positions aux lignes à 0. Cette attribution
-reprend l'ordre d'affichage historique (`rowid`) et utilise des pas de 10; les positions
-déjà renseignées sont conservées.
+La migration locale `scripts/migrate-product-sort-order.mjs` ajoute
+`products.sort_order` puis attribue aux lignes à 0 des positions basées sur l'ordre historique
+(`rowid`), avec des pas de 10; les positions déjà renseignées sont conservées.
+`scripts/migrate-product-sort-order.sql` est conservé comme référence historique, pas comme
+instruction d'exécution Turso.
 
 Pour une base locale, après sauvegarde et vérification de `data/orders.db`, exécuter depuis
 la racine du dépôt :
@@ -46,8 +45,8 @@ node .\scripts\migrate-product-sort-order.mjs
 
 Le script local n'accepte que `file:data/orders.db`, vérifie que le fichier existe et n'est
 pas un lien symbolique, et peut être relancé sans dommage. Il ne charge aucun fichier `.env`
-et refuse toute URL distante. Ne lancez pas ce script contre Turso : utilisez uniquement les
-deux instructions SQL ci-dessus, avant le déploiement du code.
+et refuse toute URL distante. Cette procédure ne permet pas de migrer Turso; aucune migration
+distante n'est autorisée.
 
 ## Migration locale des lots d'export
 La migration additive `scripts/migrate-export-batches.mjs` ajoute les identifiants de lots et
@@ -88,17 +87,15 @@ session PowerShell appelante.
 
 ## Ancienne migration distante de revue des doublons (retirée)
 
-`scripts/migrate-duplicate-review-turso.mjs` est désactivé : il affiche un message de retrait,
-renvoie un code d'échec et ne lit aucune variable de connexion ni ne crée de client de base de
-données. Ne l'exécutez pas et ne l'utilisez pas comme procédure de migration. La migration locale
-`scripts/migrate-duplicate-review.mjs` est distincte et n'accepte que sa cible SQLite locale.
+`scripts/migrate-duplicate-review-turso.mjs` est retiré et ne peut pas se connecter à une base
+distante. Ne l'utilisez pas pour migrer Turso. La migration `scripts/migrate-duplicate-review.mjs`
+est distincte et n'accepte que sa cible SQLite locale.
 
 ## Modifier et rattacher les commandes
-La route d'édition n'autorise que les commandes non exportées. Avant son déploiement, créer
-`order_edit_log` dans la base locale avec `node .\scripts\migrate-order-edit-log.mjs` (le
-script refuse les URL distantes). Pour une base Turso, le schéma correspondant est fourni dans
-`scripts/migrate-order-edit-log.sql`; il n'est pas appliqué automatiquement. Ne pas exécuter de
-migration distante sans autorisation et procédure dédiées.
+La route d'édition n'autorise que les commandes non exportées. Pour une base SQLite locale,
+`order_edit_log` peut être créé avec `node .\scripts\migrate-order-edit-log.mjs` (le script
+refuse les URL distantes). `scripts/migrate-order-edit-log.sql` est une référence de schéma
+historique; ne l'appliquez pas à Turso. Aucune migration distante n'est autorisée.
 
 Dans `/admin/commandes`, une commande normale ou confirmée nouvelle peut être marquée comme
 doublon d'une autre commande; l'opération et sa restauration sont enregistrées dans
@@ -116,13 +113,12 @@ Mettre les photos dans `public/products/` (remplacer les `.svg` provisoires).
 Les 24 gouvernorats utilisent l'orthographe exacte de Navex.
 
 ## Schéma historique de mémoire client et synchronisation Navex
-Avant de déployer le code de mémoire client, exécuter toutes les instructions de
-`scripts/migrate-customer-memory.sql` séparément dans la console SQL de Turso, après la migration
-de revue des doublons qui crée `order_review_history`. Elles ajoutent
+Le fichier `scripts/migrate-customer-memory.sql` conserve les définitions historiques des tables
+de mémoire client et Navex. Ne l'exécutez pas dans la console SQL de Turso : aucune migration
+distante n'est autorisée. Ces définitions ajoutent
 les tables de numéros à risque, colis Navex et état de synchronisation, leurs index, ainsi que
 `orders.review_reason`, `orders.review_decision` et `order_review_history.review_action`.
-Effectuer cette migration avant le déploiement; les instructions `ALTER TABLE` s'exécutent
-chacune une seule fois.
+Les instructions `ALTER TABLE` sont non idempotentes et ne doivent pas être appliquées manuellement.
 
 Pour une base SQLite locale existante, arrêter l'application puis lancer
 `node .\scripts\migrate-customer-memory.mjs` depuis la racine. Le script ne charge aucun
@@ -178,12 +174,12 @@ historiques `flagged_phones`, `navex_parcels` et `navex_sync_state` sont égalem
 n'existe dans le dépôt, et le runner ne crée ni ne modifie cette table.
 
 ### Compatibilité avec l'ancien ledger local
-L'ancien script `scripts/migrate-central-order-management.mjs` est un outil historique. Il a
-créé un ledger `schema_migrations` avec les colonnes `version`, `name` et `applied_at`, sans
-checksum ni manifeste. Le runner actuel exige le format plus récent et refuse explicitement
-l'ancien ledger. Il ne le modifie pas, ne supprime aucun enregistrement et n'invente pas de
-checksum. N'exécutez pas l'ancien script puis le nouveau runner sur le même fichier en pensant
-qu'ils partagent un ledger compatible.
+`scripts/migrate-central-order-management.mjs` est un outil de migration legacy, historique;
+ne l'utilisez pas comme procédure recommandée d'initialisation. Il a créé un ledger
+`schema_migrations` avec les colonnes `version`, `name` et `applied_at`, sans checksum ni
+manifeste. Ce ledger à trois colonnes est incompatible avec le runner actuel, qui le refuse
+explicitement sans le modifier, supprimer d'enregistrements ou inventer de checksum. Ne lancez
+pas les deux systèmes de migration sur une même base en pensant qu'ils partagent un ledger.
 
 Pour un développeur ayant déjà une base locale avec l'ancien ledger :
 
@@ -203,16 +199,16 @@ Turso/libSQL. Ne lancez pas `scripts/migrate.mjs apply` contre une base réelle,
 
 ### Limites avant tout usage Turso
 Preview et Production utilisent la même base Turso; aucune seconde base ni base de staging ne
-doit être créée pour cette procédure. Le runner n'est pas prêt pour la production. Le comportement
-transactionnel du DDL avec Turso/libSQL n'a pas été vérifié; les tests SQLite synthétiques ne le
-prouvent pas et ne constituent pas une autorisation d'exécution distante.
+doit être créée. Aucune migration distante n'est autorisée. Le runner n'est pas prêt pour la
+production. Le comportement transactionnel du DDL avec Turso/libSQL n'a pas été vérifié; les
+tests SQLite synthétiques ne le prouvent pas.
 
 Le runner ne charge aucun fichier d'environnement et lit uniquement `MIGRATION_DATABASE_URL`
 et `MIGRATION_AUTH_TOKEN`; il n'utilise pas `TURSO_DATABASE_URL`. Une cible locale `file:` reste
-disponible pour les usages locaux explicitement autorisés. Toute cible distante doit utiliser
-HTTPS, `--remote` et `--expect-host <hôte>`; l'hôte doit correspondre et être retapé dans un
-terminal interactif. Les exécutions distantes non interactives et HTTP sont refusées. Ces garde-
-fous ne constituent pas une autorisation ni une validation de compatibilité Turso.
+disponible uniquement pour les validations locales autorisées. Le lanceur contient des garde-fous
+pour ses cibles distantes, mais ils ne constituent pas une autorisation : n'utilisez aucune cible
+distante et n'exécutez aucune migration Turso. HTTPS, `--remote`, `--expect-host <hôte>` et la
+confirmation interactive ne remplacent ni l'autorisation ni la validation de compatibilité.
 
 ## Langues
 `components/I18n.tsx` : FR (avec touches tounsi) et AR (écriture arabe, RTL). Faire relire les textes par la cible.
