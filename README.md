@@ -86,77 +86,12 @@ migration contre un processus actif ou avant d'avoir autorisé cette étape. Cet
 l'URL locale uniquement au processus enfant et ne remplace pas la variable d'environnement de la
 session PowerShell appelante.
 
-## Migration Turso pour la revue des doublons (non exécutée)
+## Ancienne migration distante de revue des doublons (retirée)
 
-La migration distante, `scripts/migrate-duplicate-review-turso.mjs`, est distincte du script
-strictement local ci-dessus. Elle ne charge aucun fichier `.env`. Elle exige les variables
-`TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` et `TURSO_MIGRATION_EXPECTED_HOST`, fournies
-explicitement par l'opérateur. L'hôte attendu doit correspondre exactement à celui de l'URL.
-Le script refuse les URL `file:`, les hôtes locaux/IP, les identifiants intégrés à l'URL et
-les composants d'URL non pris en charge; il n'affiche jamais l'URL ni le jeton.
-
-Avant d'autoriser toute exécution distante :
-
-1. Choisir un instant RFC3339 et créer une base de sauvegarde nommée et conservée sans
-   modification depuis la production :
-   `turso db create <backup-name> --from-db <source-name> --timestamp <RFC3339-timestamp>`.
-   La documentation Turso décrit `--from-db` comme la création d'une base depuis une autre
-   base, avec copie à un point dans le temps. Vérifier que cette copie contient tout le schéma
-   et toutes les données attendues; ne pas l'altérer après cette validation.
-2. Créer une base de préproduction distincte depuis la copie de sauvegarde :
-   `turso db create <preprod-name> --from-db <backup-name>`. C'est cette copie restaurée,
-   et uniquement elle, qui sert aux essais de migration. Cela fournit une copie complète
-   restaurable dans Turso, mais pas un fichier de sauvegarde hors ligne.
-3. Les pages officielles consultées décrivent la création depuis un fichier SQLite
-   (`--from-file`) ou un dump SQL (`--from-dump`), mais ne documentent pas ici de commande
-   d'export d'une base distante vers ces fichiers. Si une sauvegarde hors Turso est exigée,
-   confirmer au préalable une méthode d'export officielle pour le compte et la version
-   utilisés. Ne pas considérer les CSV Navex ou de nettoyage comme une sauvegarde.
-4. Relever avant migration les nombres de lignes de `orders`, `order_items` et
-   `order_review_history`, ainsi que les références orphelines dans les articles, les
-   commandes et l'historique. Ne consigner que les nombres et métadonnées de schéma, jamais
-   les données client. Comparer également le schéma et les index entre la copie sauvegarde et
-   la préproduction restaurée. S'assurer qu'aucune application, export ou tâche de nettoyage
-   n'écrit dans la base de préproduction pendant la migration et les comparaisons.
-5. Fournir de façon sécurisée, dans un processus dédié et pour la seule base de préproduction,
-   `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` et `TURSO_MIGRATION_EXPECTED_HOST`, ce dernier
-   étant exactement l'hôte de la base ciblée. Puis exécuter
-   `node .\scripts\migrate-duplicate-review-turso.mjs`. Ne pas charger de fichiers `.env` ni
-   utiliser les valeurs de production. Le script vérifie les tables, objets préexistants,
-   statuts et références avant écriture; il n'ajoute que les colonnes/table/index manquants,
-   vérifie le schéma obtenu et confirme que les nombres de lignes sont inchangés. Après une
-   interruption, inspecter l'étape en échec et relancer sur la même base de préproduction :
-   le script valide les objets existants puis reprend les éléments manquants sans réinitialiser
-   les données.
-6. Rejouer la migration sur la préproduction et confirmer que les nombres de lignes restent
-   identiques. Tester ensuite les décisions humaines, les références, les nettoyages et les
-   deux exports Navex (dont `?all=1`) : en-têtes, ordre des colonnes, séparateurs, CRLF,
-   échappement, noms de fichiers et comportement `exported_at`. Utiliser des commandes
-   synthétiques pour tester les suppressions; comparer les nombres et vérifier l'absence de
-   références orphelines avant/après.
-7. Préparer une étape de production séparément et avec une nouvelle autorisation, uniquement
-   après restauration de la sauvegarde et réussite de tous les contrôles de préproduction.
-   Appliquer le schéma avant de déployer le code qui utilise les nouveaux objets. Cette
-   documentation n'autorise aucune connexion ni migration de production.
-
-La migration distante ajoute `duplicate_status` sans `CHECK` : la documentation Turso actuelle
-sur `ALTER TABLE ... ADD COLUMN` exige une table vide lorsqu'on ajoute une colonne avec
-`CHECK`. L'application valide les statuts pour cette voie additive; la table d'historique
-créée conserve sa contrainte de statut. `duplicate_of` reste un entier sans clé étrangère,
-comme dans le schéma local. L'API de revue vérifie l'existence d'une référence et les routes de
-nettoyage protègent les commandes référencées ou historisées. L'historique enregistre
-`reviewed_by = 'admin'`, identifiant de l'utilisateur Basic actuel; les entrées antérieures à
-cette colonne reçoivent `'unknown'` par défaut. Toutefois, Turso indique que l'application
-des clés étrangères est désactivée par défaut, et l'application ne l'active pas sur chaque
-connexion. Les clés étrangères déclarées dans l'historique ne protègent donc pas
-les écritures/suppressions directes en base. Cette migration n'ajoute ni trigger ni contrainte
-supplémentaire : tester cette limite en préproduction et décider d'un mécanisme d'intégrité
-séparément revu avant la production si les écritures directes doivent être bloquées.
-
-Références : [ALTER TABLE Turso](https://docs.turso.tech/sql-reference/statements/alter-table.md),
-[PRAGMA Turso](https://docs.turso.tech/sql-reference/pragmas.md),
-[création de base Turso](https://docs.turso.tech/cli/db/create.md) et
-[guide de migration/import Turso](https://docs.turso.tech/cloud/migrate-to-turso.md).
+`scripts/migrate-duplicate-review-turso.mjs` est désactivé : il affiche un message de retrait,
+renvoie un code d'échec et ne lit aucune variable de connexion ni ne crée de client de base de
+données. Ne l'exécutez pas et ne l'utilisez pas comme procédure de migration. La migration locale
+`scripts/migrate-duplicate-review.mjs` est distincte et n'accepte que sa cible SQLite locale.
 
 ## Modifier et rattacher les commandes
 La route d'édition n'autorise que les commandes non exportées. Avant son déploiement, créer
@@ -218,23 +153,66 @@ node --env-file=.env.local .\scripts\navex-discover-states.mjs .\codes-navex.txt
 Le rapport n'affiche que les états distincts et leurs nombres, jamais les codes ou les
 informations de livreur. N'utiliser que la cible `https://app.navex.tn`.
 
-## Fondation de gestion centralisée des commandes
-La migration versionnée `scripts/migrate-central-order-management.mjs` ajoute le registre
-`schema_migrations`, les tables `customers`, `customer_phones` et `order_activity`, ainsi que
-`orders.customer_id` et `orders.source`. Elle est additive et ne s'exécute pas au démarrage ni
-au build. Les anciennes commandes restent sans client (`customer_id = NULL`) et reçoivent
-`source = 'legacy_unknown'`; aucune identité ou source n'est déduite des numéros de téléphone.
-Les clés étrangères sont activées et vérifiées pendant l'exécution de la migration.
+## Migrations de gestion centralisée des commandes
+Les migrations versionnées `0000_baseline`, `0001_central_order_foundation` et
+`0002_order_archival` sont exécutées uniquement par l'outil manuel
+`scripts/migrate.mjs`. L'application, `npm test` et le build ne le lancent pas. `npm test`
+utilise des bases SQLite synthétiques isolées et, pour les tests d'intégration, un serveur HTTP
+local sur loopback; il ne valide pas un vrai fichier local ni Turso et ne contacte aucune base
+distante.
+Le baseline valide le schéma reconnu et enregistre un manifeste de schéma; il ne conserve pas
+un condensé métier censé rester constant après la migration. Pour chaque migration de schéma,
+le runner calcule dans la transaction des condensés SHA-256 canoniques des commandes et articles
+avant/après, refuse l'opération si les valeurs diffèrent, puis enregistre uniquement cette
+preuve de préservation avec l'entrée de migration. Les écritures normales ultérieures ne
+remettent donc pas en cause cette preuve. Les versions suivantes ajoutent les clients et
+l'activité, puis `orders.archived_at` nullable de type `TEXT`, sans valeur par défaut, ainsi
+qu'un index non unique, non partiel, ascendant et en collation `BINARY`. Le runner ne modifie pas
+`PRAGMA foreign_keys`; `apply` affiche la valeur observée. La signature de base est limitée aux
+colonnes, contraintes et variantes explicitement reconnues; les formes non reconnues doivent
+être examinées, pas adoptées implicitement. Pour compatibilité, `orders.review_reason`,
+`orders.review_decision`, `order_review_history.review_action` et `products.sort_order` sont
+optionnelles; les colonnes de prix acceptent les types SQLite `REAL` ou `INTEGER`. Les tables
+historiques `flagged_phones`, `navex_parcels` et `navex_sync_state` sont également optionnelles.
+`order_parcels` n'est pas inclus dans la signature : aucune définition DDL faisant autorité
+n'existe dans le dépôt, et le runner ne crée ni ne modifie cette table.
 
-Après sauvegarde, appliquer uniquement à une base SQLite locale existante explicitement ciblée :
+### Compatibilité avec l'ancien ledger local
+L'ancien script `scripts/migrate-central-order-management.mjs` est un outil historique. Il a
+créé un ledger `schema_migrations` avec les colonnes `version`, `name` et `applied_at`, sans
+checksum ni manifeste. Le runner actuel exige le format plus récent et refuse explicitement
+l'ancien ledger. Il ne le modifie pas, ne supprime aucun enregistrement et n'invente pas de
+checksum. N'exécutez pas l'ancien script puis le nouveau runner sur le même fichier en pensant
+qu'ils partagent un ledger compatible.
 
-```powershell
-node .\scripts\migrate-central-order-management.mjs --database .\data\orders.db
-```
+Pour un développeur ayant déjà une base locale avec l'ancien ledger :
 
-Le script exige ce chemin explicite, refuse les URL distantes et les liens symboliques. Cette
-phase n'ajoute pas le schéma initial des commandes : une base vide sans table `orders` n'est pas
-une cible valide. Ne pas exécuter la migration sur une base Turso ou de production.
+1. Ne pointez pas le runner sur cette base et ne modifiez pas son ledger.
+2. Préservez l'original et faites examiner l'historique et le schéma sur une copie locale
+   explicitement jetable, hors de l'application.
+3. Comparez chaque version/nom historique au code de migration réellement appliqué. N'ajoutez
+   jamais rétroactivement un checksum à une ancienne ligne et ne le déduisez pas du nom ou de la
+   forme actuelle du schéma.
+4. Si l'équivalence n'est pas démontrable, arrêtez. L'adoption nécessite une procédure distincte,
+   explicitement revue, qui conserve l'ancien ledger et toutes ses lignes. Cette adoption n'est
+   pas implémentée par le runner.
+
+Validez les changements du runner avec les tests sur bases SQLite synthétiques isolées.
+Ces tests ne prouvent ni le comportement d'une base locale existante ni la compatibilité avec
+Turso/libSQL. Ne lancez pas `scripts/migrate.mjs apply` contre une base réelle, locale ou distante.
+
+### Limites avant tout usage Turso
+Preview et Production utilisent la même base Turso; aucune seconde base ni base de staging ne
+doit être créée pour cette procédure. Le runner n'est pas prêt pour la production. Le comportement
+transactionnel du DDL avec Turso/libSQL n'a pas été vérifié; les tests SQLite synthétiques ne le
+prouvent pas et ne constituent pas une autorisation d'exécution distante.
+
+Le runner ne charge aucun fichier d'environnement et lit uniquement `MIGRATION_DATABASE_URL`
+et `MIGRATION_AUTH_TOKEN`; il n'utilise pas `TURSO_DATABASE_URL`. Une cible locale `file:` reste
+disponible pour les usages locaux explicitement autorisés. Toute cible distante doit utiliser
+HTTPS, `--remote` et `--expect-host <hôte>`; l'hôte doit correspondre et être retapé dans un
+terminal interactif. Les exécutions distantes non interactives et HTTP sont refusées. Ces garde-
+fous ne constituent pas une autorisation ni une validation de compatibilité Turso.
 
 ## Langues
 `components/I18n.tsx` : FR (avec touches tounsi) et AR (écriture arabe, RTL). Faire relire les textes par la cible.
