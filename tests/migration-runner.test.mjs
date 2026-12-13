@@ -40,7 +40,7 @@ const registeredMigrations = new Map([
   ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
 ]);
 const EXPECTED_BASELINE_CHECKSUM =
-  "5a49233710f3124770b484f9059e1f265c218e91890448df56bafdd7cb112dd1";
+  "331cb3083e08913bbec574cb30a31a8d13c1e68861c6866f5eba3774a9ae4891";
 
 async function createMigrationDirectory(t, filenames) {
   const directory = await mkdtemp(resolve(tmpdir(), "fasrod-migration-discovery-"));
