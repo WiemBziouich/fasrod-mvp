@@ -1363,6 +1363,14 @@ test("Navex migration works without the optional legacy parcel table", async (t)
   );
 
   const shipmentColumns = await db.execute("PRAGMA table_info(navex_shipments)");
+  const priceMillimes = shipmentColumns.rows.find(
+    (column) => String(column.name) === "price_millimes"
+  );
+  assert.equal(String(priceMillimes?.type).toUpperCase(), "INTEGER");
+  assert.equal(
+    shipmentColumns.rows.some((column) => String(column.name) === "price"),
+    false
+  );
   assert.ok(
     shipmentColumns.rows.some((column) => String(column.name) === "last_synced_at")
   );
@@ -1387,16 +1395,27 @@ test("Navex migration works without the optional legacy parcel table", async (t)
   const associationIndexes = await db.execute(
     "PRAGMA index_list(navex_order_shipment_associations)"
   );
-  assert.ok(
-    associationIndexes.rows.some(
-      (index) => String(index.name) === "idx_navex_order_shipment_code_status"
-    )
-  );
-  assert.ok(
-    associationIndexes.rows.some(
-      (index) => String(index.name) === "idx_navex_order_shipment_status_order"
-    )
-  );
+  for (const [name, expectedColumns] of [
+    [
+      "idx_navex_order_shipment_code_status",
+      ["shipment_code", "association_status"],
+    ],
+    [
+      "idx_navex_order_shipment_status_order",
+      ["association_status", "order_id"],
+    ],
+  ]) {
+    assert.ok(
+      associationIndexes.rows.some((index) => String(index.name) === name),
+      `${name} is missing`
+    );
+    const indexColumns = await db.execute(`PRAGMA index_info("${name}")`);
+    assert.deepEqual(
+      indexColumns.rows.map((column) => String(column.name)),
+      expectedColumns,
+      `${name} has unexpected columns or order`
+    );
+  }
   const shipmentIndexes = await db.execute("PRAGMA index_list(navex_shipments)");
   assert.ok(
     shipmentIndexes.rows.some(
@@ -1472,6 +1491,23 @@ test("Navex event and association constraints enforce deduplication and restrict
     }),
     /append-only/
   );
+  for (const category of [
+    "disponible_demain",
+    "non_disponible",
+    "non_conforme",
+    "verifier_expediteur",
+    "non_serieux",
+    "autre",
+  ]) {
+    await db.execute({
+      sql: `
+        INSERT INTO navex_shipment_events (
+          shipment_code, dedupe_key, motif_category
+        ) VALUES (?, ?, ?)
+      `,
+      args: ["345678901234", `motif-${category}`, category],
+    });
+  }
   await assert.rejects(
     db.execute({
       sql: `
