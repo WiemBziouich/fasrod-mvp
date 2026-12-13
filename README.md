@@ -27,7 +27,9 @@ Production : `npm run build && npm start` sur un VPS (le dossier `data/` doit ê
   jamais exportée. La décision est journalisée dans l'historique. Les commandes en revue et les doublons confirmés sont exclues des deux exports
   Navex; les colonnes et le format Navex restent inchangés. Chaque export normal crée
   un lot récupérable et les commandes ne deviennent éligibles au nettoyage qu'après confirmation
-  de leur import Navex, puis 30 jours supplémentaires.
+  de leur import Navex, puis 30 jours supplémentaires selon l'ancienne règle.
+  La suppression définitive est temporairement désactivée en attendant une
+  rétention tenant compte des expéditions Navex.
 
 ## Ordre d'affichage des produits
 La migration locale `scripts/migrate-product-sort-order.mjs` ajoute

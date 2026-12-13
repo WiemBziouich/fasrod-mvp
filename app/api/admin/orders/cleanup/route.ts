@@ -5,6 +5,18 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function POST() {
+  return NextResponse.json(
+    {
+      error: "permanent_cleanup_disabled",
+      message:
+        "Permanent order cleanup is temporarily disabled pending shipment-aware retention.",
+    },
+    { status: 410 }
+  );
+}
+
+// Retained for review; POST never invokes this legacy deletion path.
+async function permanentlyDeleteEligibleOrders() {
   const tx = await db.transaction("write");
 
   try {
@@ -63,3 +75,5 @@ export async function POST() {
     return NextResponse.json({ error: "cleanup_failed" }, { status: 500 });
   }
 }
+
+void permanentlyDeleteEligibleOrders;
