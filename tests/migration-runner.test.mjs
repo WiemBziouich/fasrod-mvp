@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -14,6 +15,7 @@ import {
   discoverMigrations,
   getMigrationStatus,
   migrationChecksum,
+  migrationChecksumFromContents,
   migrationPlan,
   redactMigrationSecrets,
   resolveMigrationTarget,
@@ -422,6 +424,15 @@ async function recordBaseline(db, metadata, checksum = null) {
   });
 }
 
+test("migration checksums are stable across LF and CRLF", () => {
+  const lf = Buffer.from("first line\nsecond line\n");
+  const crlf = Buffer.from("first line\r\nsecond line\r\n");
+  assert.equal(
+    migrationChecksumFromContents(lf),
+    migrationChecksumFromContents(crlf)
+  );
+});
+
 test("baseline is recorded without changing the existing schema or rows", async (t) => {
   const db = await createSyntheticDatabase(t);
   const baselineMetadata = await captureBaseline(db);
@@ -511,6 +522,25 @@ test("baseline is recorded without changing the existing schema or rows", async 
     }),
     /FOREIGN KEY constraint failed/
   );
+});
+
+test("legacy CRLF baseline checksums remain valid", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const metadata = await captureBaseline(db);
+  const source = await readFile(
+    new URL("../scripts/migrations/0000_baseline.mjs", import.meta.url)
+  );
+  const normalizedSource = source.toString("utf8").replace(/\r\n/g, "\n");
+  const legacyWindowsChecksum = createHash("sha256")
+    .update(normalizedSource.replace(/\n/g, "\r\n"), "utf8")
+    .digest("hex");
+
+  await recordBaseline(db, metadata, legacyWindowsChecksum);
+  const status = await getMigrationStatus(db);
+  const baselineStatus = status.find((item) => item.version === 0);
+
+  assert.equal(baselineStatus?.checksum, EXPECTED_BASELINE_CHECKSUM);
+  assert.equal(baselineStatus?.checksumMatches, true);
 });
 
 test("baseline rejects missing required objects and incompatible known columns", async (t) => {

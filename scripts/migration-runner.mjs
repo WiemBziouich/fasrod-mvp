@@ -836,10 +836,34 @@ async function getLedger(db) {
   return rows.rows;
 }
 
-async function migrationChecksum(migration) {
+function normalizeMigrationContents(contents) {
+  return contents.toString("utf8").replace(/\r\n/g, "\n");
+}
+
+function hashMigrationContents(contents) {
+  return createHash("sha256").update(contents, "utf8").digest("hex");
+}
+
+export function migrationChecksumFromContents(contents) {
+  return hashMigrationContents(normalizeMigrationContents(contents));
+}
+
+function legacyWindowsMigrationChecksumFromContents(contents) {
+  const normalized = normalizeMigrationContents(contents);
+  return hashMigrationContents(normalized.replace(/\n/g, "\r\n"));
+}
+
+async function migrationChecksumDetails(migration) {
   const path = resolve(SCRIPT_DIR, "migrations", `${migration.name}.mjs`);
   const contents = await readFile(path);
-  return createHash("sha256").update(contents).digest("hex");
+  return {
+    checksum: migrationChecksumFromContents(contents),
+    legacyWindowsChecksum: legacyWindowsMigrationChecksumFromContents(contents),
+  };
+}
+
+async function migrationChecksum(migration) {
+  return (await migrationChecksumDetails(migration)).checksum;
 }
 
 export async function getMigrationStatus(db) {
@@ -850,7 +874,8 @@ export async function getMigrationStatus(db) {
   );
   const migrations = [];
   for (const migration of MIGRATIONS) {
-    const checksum = await migrationChecksum(migration);
+    const { checksum, legacyWindowsChecksum } =
+      await migrationChecksumDetails(migration);
     const row = byVersion.get(migration.version);
     migrations.push({
       version: migration.version,
@@ -859,7 +884,9 @@ export async function getMigrationStatus(db) {
       applied: Boolean(row),
       appliedAt: row ? String(row.applied_at) : null,
       nameMatches: row ? String(row.name) === migration.name : null,
-      checksumMatches: row ? String(row.checksum) === checksum : null,
+      checksumMatches: row
+        ? [checksum, legacyWindowsChecksum].includes(String(row.checksum))
+        : null,
       metadata: row?.metadata_json
         ? JSON.parse(String(row.metadata_json))
         : null,
