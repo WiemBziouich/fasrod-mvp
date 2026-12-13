@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { createClient } from "@libsql/client";
 import {
@@ -8,19 +11,45 @@ import {
   checkDatabaseReadOnly,
   confirmRemoteTarget,
   currentDataFingerprints,
+  discoverMigrations,
   getMigrationStatus,
   migrationChecksum,
   migrationPlan,
   redactMigrationSecrets,
   resolveMigrationTarget,
   verifyDatabase,
+  verifyNavexShipmentTracking,
   verifyOrderArchival,
 } from "../scripts/migration-runner.mjs";
+import * as foundation from "../scripts/migrations/0001_central_order_foundation.mjs";
+import * as archival from "../scripts/migrations/0002_order_archival.mjs";
+import * as navexShipmentTracking from "../scripts/migrations/0003_navex_shipment_tracking.mjs";
+import {
+  getLegacySourceCount,
+} from "../scripts/migrations/0003_navex_shipment_tracking.mjs";
 import {
   expectedTables,
   ledgerSql,
 } from "../scripts/migrations/0000_baseline.mjs";
 import * as baseline from "../scripts/migrations/0000_baseline.mjs";
+
+const registeredMigrations = new Map([
+  ["0000_baseline.mjs", baseline],
+  ["0001_central_order_foundation.mjs", foundation],
+  ["0002_order_archival.mjs", archival],
+  ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
+]);
+const EXPECTED_BASELINE_CHECKSUM =
+  "331cb3083e08913bbec574cb30a31a8d13c1e68861c6866f5eba3774a9ae4891";
+
+async function createMigrationDirectory(t, filenames) {
+  const directory = await mkdtemp(resolve(tmpdir(), "fasrod-migration-discovery-"));
+  t.after(async () => rm(directory, { recursive: true, force: true }));
+  for (const filename of filenames) {
+    await writeFile(resolve(directory, filename), "// synthetic migration file\n");
+  }
+  return directory;
+}
 
 async function createSyntheticDatabase(t, {
   omitTable = null,
@@ -215,6 +244,128 @@ async function createSyntheticDatabase(t, {
   return db;
 }
 
+test("migration discovery validates and deterministically sorts registered files", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0003_navex_shipment_tracking.mjs",
+    "0002_order_archival.mjs",
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+  ]);
+  const discovered = discoverMigrations(directory, registeredMigrations);
+  assert.deepEqual(
+    discovered.map((migration) => [migration.version, migration.name]),
+    [
+      [0, "0000_baseline"],
+      [1, "0001_central_order_foundation"],
+      [2, "0002_order_archival"],
+      [3, "0003_navex_shipment_tracking"],
+    ]
+  );
+  assert.deepEqual(
+    discoverMigrations(directory, registeredMigrations).map((migration) => migration.name),
+    discovered.map((migration) => migration.name)
+  );
+});
+
+test("migration discovery refuses files not registered by the runner", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0002_order_archival.mjs",
+    "0003_navex_shipment_tracking.mjs",
+    "0004_unregistered.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(directory, registeredMigrations),
+    /Unregistered migration file: 0004_unregistered\.mjs/
+  );
+});
+
+test("migration discovery rejects duplicate versions and invalid filenames", async (t) => {
+  const duplicateDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0001_alternate_foundation.mjs",
+    "0002_order_archival.mjs",
+  ]);
+  const alternate = {
+    ...foundation,
+    name: "alternate_foundation",
+  };
+  const duplicateRegistry = new Map(registeredMigrations);
+  duplicateRegistry.set("0001_alternate_foundation.mjs", alternate);
+  assert.throws(
+    () => discoverMigrations(duplicateDirectory, duplicateRegistry),
+    /Duplicate migration version 1/
+  );
+
+  const invalidDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "not-a-migration.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(invalidDirectory, registeredMigrations),
+    /Invalid migration filename: not-a-migration\.mjs/
+  );
+});
+
+test("migration discovery rejects version/name metadata mismatches and missing registered files", async (t) => {
+  const directory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+    "0002_order_archival.mjs",
+    "0003_navex_shipment_tracking.mjs",
+  ]);
+  const wrongVersion = new Map(registeredMigrations);
+  wrongVersion.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    version: 3,
+  });
+  assert.throws(
+    () => discoverMigrations(directory, wrongVersion),
+    /filename version\/name does not match migration metadata/
+  );
+
+  const wrongName = new Map(registeredMigrations);
+  wrongName.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    name: "0001_different_name",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, wrongName),
+    /filename version\/name does not match migration metadata/
+  );
+
+  const invalidVersion = new Map(registeredMigrations);
+  invalidVersion.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    version: "1",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, invalidVersion),
+    /metadata version must be an integer/
+  );
+
+  const invalidMetadata = new Map(registeredMigrations);
+  invalidMetadata.set("0001_central_order_foundation.mjs", {
+    ...foundation,
+    description: " ",
+  });
+  assert.throws(
+    () => discoverMigrations(directory, invalidMetadata),
+    /metadata is incomplete or invalid/
+  );
+
+  const missingDirectory = await createMigrationDirectory(t, [
+    "0000_baseline.mjs",
+    "0001_central_order_foundation.mjs",
+  ]);
+  assert.throws(
+    () => discoverMigrations(missingDirectory, registeredMigrations),
+    /Registered migration file\(s\) are missing: 0002_order_archival\.mjs, 0003_navex_shipment_tracking\.mjs/
+  );
+});
+
 function createReadOnlyClientSpy(db) {
   const operations = [];
   const execute = async (target, statement) => {
@@ -280,6 +431,7 @@ test("baseline is recorded without changing the existing schema or rows", async 
     "0000_baseline",
     "0001_central_order_foundation",
     "0002_order_archival",
+    "0003_navex_shipment_tracking",
   ]);
   const after = await verifyDatabase(db);
   assert.ok(status.every((item) => item.nameMatches && item.checksumMatches));
@@ -505,13 +657,13 @@ test("read-only check reports an old ledger without treating it as a schema erro
 test("optional tables may be absent and unsupported order_parcels is left untouched", async (t) => {
   const db = await createSyntheticDatabase(t, { includeOptional: false });
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 3);
+  assert.equal(status.length, 4);
   const unknownTable = await createSyntheticDatabase(t, {
     includeOptional: false,
     includeUnknownOrderParcels: true,
   });
   const unknownStatus = await applyPendingMigrations(unknownTable);
-  assert.equal(unknownStatus.length, 3);
+  assert.equal(unknownStatus.length, 4);
   const parcel = await unknownTable.execute(
     "SELECT payload FROM order_parcels WHERE parcel_key = 'synthetic'"
   );
@@ -526,7 +678,7 @@ test("documented compatible legacy variants pass baseline validation", async (t)
     orderItemsForeignKey: true,
   });
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 3);
+  assert.equal(status.length, 4);
   await verifyDatabase(db);
 });
 
@@ -569,7 +721,7 @@ test("a failed transaction rolls back intermediate DDL and can be retried", asyn
   assert.equal(partial.rows.length, 0);
   await assert.rejects(
     verifyDatabase(db),
-    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival/
+    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
   );
   await db.execute(`
     INSERT INTO orders (
@@ -579,15 +731,15 @@ test("a failed transaction rolls back intermediate DDL and can be retried", asyn
       'prod-2', 'Item', 1, 15, 8, 23)
   `);
   const retried = await applyPendingMigrations(db);
-  assert.deepEqual(retried.map((item) => item.version), [0, 1, 2]);
+  assert.deepEqual(retried.map((item) => item.version), [0, 1, 2, 3]);
   const secondRun = await applyPendingMigrations(db);
-  assert.deepEqual(secondRun.map((item) => item.version), [0, 1, 2]);
+  assert.deepEqual(secondRun.map((item) => item.version), [0, 1, 2, 3]);
   assert.equal(
     Number(
       (await db.execute("SELECT COUNT(*) AS count FROM schema_migrations")).rows[0]
         .count
     ),
-    3
+    4
   );
   const foreignKeysAfter = await db.execute("PRAGMA foreign_keys");
   assert.equal(
@@ -607,7 +759,7 @@ test("a compatible pre-existing partial object is verified and resumed", async (
     )
   `);
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 3);
+  assert.equal(status.length, 4);
   const customerTable = await db.execute(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customers'"
   );
@@ -679,7 +831,7 @@ test("data changed inside migration transaction causes rollback and safe retry",
   assert.equal(foundation.rows.length, 0);
   await assert.rejects(
     verifyDatabase(db),
-    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival/
+    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
   );
   const retried = await applyPendingMigrations(db);
   assert.equal(retried.every((migration) => migration.applied), true);
@@ -806,7 +958,7 @@ test("verify refuses a baseline ledger with pending migrations", async (t) => {
 
   await assert.rejects(
     verifyDatabase(db),
-    /Migration verification failed; pending migration\(s\): 0001_central_order_foundation, 0002_order_archival/
+    /Migration verification failed; pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
   );
 });
 
@@ -996,6 +1148,551 @@ test("archival migration rolls back DDL failures and retry preserves all order d
   }
 });
 
+test("Navex migration backfills legacy parcels as candidates and resumes safely", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const legacyRows = [
+    [
+      "123456789012",
+      "21234567",
+      "29876543",
+      "returned",
+      "Retour dépôt",
+      "Retour en cours",
+      125,
+      "2026-10-01",
+      31,
+      "2026-10-01 08:00:00",
+      "2026-10-02 09:00:00",
+      "2026-10-02 09:00:00",
+    ],
+    [
+      "234567890123",
+      "21112222",
+      "",
+      "in_transit",
+      "En cours",
+      "",
+      null,
+      "2026-10-03",
+      99999,
+      "2026-10-03 08:00:00",
+      "2026-10-03 08:00:00",
+      "2026-10-03 08:00:00",
+    ],
+  ];
+  for (const row of legacyRows) {
+    await db.execute({
+      sql: `
+        INSERT INTO navex_parcels (
+          code, phone, phone2, state, state_raw, motif, price, parcel_date,
+          order_id, first_seen_at, state_changed_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: row,
+    });
+  }
+  const legacyBefore = await db.execute(
+    "SELECT * FROM navex_parcels ORDER BY code"
+  );
+  const baselineChecksum = await migrationChecksum(baseline);
+  assert.equal(baselineChecksum, EXPECTED_BASELINE_CHECKSUM);
+
+  await assert.rejects(
+    applyPendingMigrations(db, {
+      faultAfterStatement: 1,
+      faultMigrationVersion: navexShipmentTracking.version,
+    }),
+    /Injected failure after migration statement 1/
+  );
+  const rolledBackTables = await db.execute(`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table'
+      AND name IN (
+        'navex_shipments',
+        'navex_shipment_events',
+        'navex_order_shipment_associations'
+      )
+  `);
+  assert.equal(rolledBackTables.rows.length, 0);
+  assert.deepEqual(
+    (await db.execute(
+      "SELECT * FROM navex_parcels ORDER BY code"
+    )).rows,
+    legacyBefore.rows
+  );
+  await assert.rejects(
+    verifyDatabase(db),
+    /pending migration\(s\): 0003_navex_shipment_tracking/
+  );
+
+  const status = await applyPendingMigrations(db);
+  assert.equal(status.find((item) => item.version === 3)?.applied, true);
+  assert.equal(status.find((item) => item.version === 0)?.checksum, baselineChecksum);
+  assert.equal(status.find((item) => item.version === 3)?.checksumMatches, true);
+  await verifyNavexShipmentTracking(db);
+  await verifyDatabase(db);
+
+  const copied = await db.execute(`
+    SELECT code, phone, phone2, price_millimes, parcel_date, legacy_state,
+      legacy_state_raw, legacy_state_changed_at, legacy_order_id, motif,
+      first_seen_at, created_at, updated_at
+    FROM navex_shipments
+    ORDER BY code
+  `);
+  assert.equal(copied.rows.length, legacyRows.length);
+  assert.equal(copied.rows[0].code, "123456789012");
+  assert.equal(Number(copied.rows[0].price_millimes), 125000);
+  assert.equal(copied.rows[0].legacy_state, "returned");
+  assert.equal(copied.rows[0].legacy_state_raw, "Retour dépôt");
+  assert.equal(Number(copied.rows[0].legacy_order_id), 31);
+  assert.equal(copied.rows[1].code, "234567890123");
+  assert.equal(copied.rows[1].price_millimes, null);
+  assert.equal(Number(copied.rows[1].legacy_order_id), 99999);
+  assert.equal(
+    Number(
+      (await db.execute(
+        "SELECT COUNT(*) AS count FROM navex_order_shipment_associations"
+      )).rows[0].count
+    ),
+    0
+  );
+  assert.deepEqual(
+    (await db.execute(
+      "SELECT * FROM navex_parcels ORDER BY code"
+    )).rows,
+    legacyBefore.rows
+  );
+
+  await db.execute("DELETE FROM schema_migrations WHERE version = 3");
+  await db.execute("DROP INDEX uq_navex_active_shipment_per_order");
+  await db.execute("DROP TRIGGER navex_shipment_events_prevent_update");
+  const resumed = await applyPendingMigrations(db);
+  assert.equal(resumed.find((item) => item.version === 3)?.applied, true);
+  await verifyNavexShipmentTracking(db);
+  assert.equal(
+    Number(
+      (await db.execute(
+        "SELECT COUNT(*) AS count FROM navex_shipments"
+      )).rows[0].count
+    ),
+    legacyRows.length
+  );
+  assert.equal(
+    Number(
+      (await db.execute(
+        "SELECT COUNT(*) AS count FROM navex_order_shipment_associations"
+      )).rows[0].count
+    ),
+    0
+  );
+  assert.deepEqual(
+    (await db.execute(
+      "SELECT * FROM navex_parcels ORDER BY code"
+    )).rows,
+    legacyBefore.rows
+  );
+});
+
+test("Navex migration works without the optional legacy parcel table", async (t) => {
+  const db = await createSyntheticDatabase(t, { includeOptional: false });
+  const status = await applyPendingMigrations(db);
+  await verifyNavexShipmentTracking(db);
+  assert.equal(status.find((item) => item.version === 3)?.name, navexShipmentTracking.name);
+  assert.equal(
+    (await db.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'navex_parcels'"
+    )).rows.length,
+    0
+  );
+  assert.equal(
+    Number(
+      (await db.execute(
+        "SELECT COUNT(*) AS count FROM navex_shipments"
+      )).rows[0].count
+    ),
+    0
+  );
+  const check = await checkDatabaseReadOnly(db);
+  assert.equal(check.ok, true);
+  assert.deepEqual(check.errors, []);
+  await assert.rejects(
+    db.execute({
+      sql: "INSERT INTO navex_shipments (code) VALUES (?)",
+      args: [null],
+    }),
+    /NOT NULL constraint failed/
+  );
+  await assert.rejects(
+    db.execute({
+      sql: "INSERT INTO navex_shipments (code) VALUES (?)",
+      args: [""],
+    }),
+    /CHECK constraint failed/
+  );
+
+  await db.execute({
+    sql: `
+      INSERT INTO navex_shipments (
+        code, price_millimes, provider_status_code, provider_status_label
+      ) VALUES (?, ?, ?, ?)
+    `,
+    args: ["998877665544", 25500, 987654, "État futur inconnu"],
+  });
+  const unknownStatus = await db.execute({
+    sql: "SELECT phone, price_millimes, provider_status_code, provider_status_label FROM navex_shipments WHERE code = ?",
+    args: ["998877665544"],
+  });
+  assert.equal(unknownStatus.rows[0].phone, null);
+  assert.equal(Number(unknownStatus.rows[0].price_millimes), 25500);
+  assert.equal(Number(unknownStatus.rows[0].provider_status_code), 987654);
+  assert.equal(unknownStatus.rows[0].provider_status_label, "État futur inconnu");
+  await db.execute({
+    sql: "INSERT INTO navex_shipments (code, price_millimes) VALUES (?, ?)",
+    args: ["998877665545", 65000],
+  });
+  assert.equal(
+    Number(
+      (
+        await db.execute({
+          sql: "SELECT price_millimes FROM navex_shipments WHERE code = ?",
+          args: ["998877665545"],
+        })
+      ).rows[0].price_millimes
+    ),
+    65000
+  );
+
+  const shipmentColumns = await db.execute("PRAGMA table_info(navex_shipments)");
+  const priceMillimes = shipmentColumns.rows.find(
+    (column) => String(column.name) === "price_millimes"
+  );
+  assert.equal(String(priceMillimes?.type).toUpperCase(), "INTEGER");
+  assert.equal(
+    shipmentColumns.rows.some((column) => String(column.name) === "price"),
+    false
+  );
+  assert.ok(
+    shipmentColumns.rows.some((column) => String(column.name) === "last_synced_at")
+  );
+  const eventColumns = await db.execute("PRAGMA table_info(navex_shipment_events)");
+  assert.deepEqual(
+    eventColumns.rows.map((column) => String(column.name)),
+    [
+      "id",
+      "shipment_code",
+      "dedupe_key",
+      "occurred_at",
+      "provider_status_code",
+      "provider_status_label",
+      "motif_category",
+      "recorded_at",
+    ]
+  );
+  const eventDefinition = await db.execute(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'navex_shipment_events'"
+  );
+  assert.match(String(eventDefinition.rows[0].sql), /motif_category/);
+  const associationIndexes = await db.execute(
+    "PRAGMA index_list(navex_order_shipment_associations)"
+  );
+  for (const [name, expectedColumns] of [
+    [
+      "idx_navex_order_shipment_code_status",
+      ["shipment_code", "association_status"],
+    ],
+    [
+      "idx_navex_order_shipment_status_order",
+      ["association_status", "order_id"],
+    ],
+  ]) {
+    assert.ok(
+      associationIndexes.rows.some((index) => String(index.name) === name),
+      `${name} is missing`
+    );
+    const indexColumns = await db.execute(`PRAGMA index_info("${name}")`);
+    assert.deepEqual(
+      indexColumns.rows.map((column) => String(column.name)),
+      expectedColumns,
+      `${name} has unexpected columns or order`
+    );
+  }
+  const shipmentIndexes = await db.execute("PRAGMA index_list(navex_shipments)");
+  assert.ok(
+    shipmentIndexes.rows.some(
+      (index) => String(index.name) === "idx_navex_shipments_status_code"
+    )
+  );
+  assert.ok(
+    shipmentIndexes.rows.some(
+      (index) => String(index.name) === "idx_navex_shipments_last_synced_at"
+    )
+  );
+});
+
+test("legacy backfill refuses duplicate or NULL source codes", async (t) => {
+  const db = createClient({ url: "file::memory:", intMode: "bigint" });
+  t.after(async () => db.close());
+  await db.execute(`
+    CREATE TABLE navex_parcels (
+      code TEXT,
+      phone TEXT NOT NULL
+    )
+  `);
+  await db.execute(
+    "INSERT INTO navex_parcels (code, phone) VALUES ('same-code', '11112222'), ('same-code', '22223333'), (NULL, '33334444')"
+  );
+  await assert.rejects(
+    getLegacySourceCount(db),
+    /duplicate or NULL codes/
+  );
+});
+
+test("Navex event and association constraints enforce deduplication and restrict deletes", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  await db.execute("PRAGMA foreign_keys = ON");
+  await applyPendingMigrations(db);
+  assert.equal(
+    Number((await db.execute("PRAGMA foreign_keys")).rows[0].foreign_keys),
+    1
+  );
+
+  for (const code of ["345678901234", "456789012345"]) {
+    await db.execute({
+      sql: "INSERT INTO navex_shipments (code) VALUES (?)",
+      args: [code],
+    });
+  }
+  await db.execute({
+    sql: `
+      INSERT INTO navex_shipment_events (
+        shipment_code, dedupe_key, provider_status_code, provider_status_label,
+        motif_category
+      ) VALUES (?, ?, ?, ?, ?)
+    `,
+    args: [
+      "345678901234",
+      "event-1",
+      987654,
+      "État futur inconnu",
+      "non_disponible",
+    ],
+  });
+  await assert.rejects(
+    db.execute({
+      sql: "UPDATE navex_shipment_events SET provider_status_label = ? WHERE dedupe_key = ?",
+      args: ["edited event", "event-1"],
+    }),
+    /append-only/
+  );
+  await assert.rejects(
+    db.execute({
+      sql: "DELETE FROM navex_shipment_events WHERE dedupe_key = ?",
+      args: ["event-1"],
+    }),
+    /append-only/
+  );
+  for (const category of [
+    "disponible_demain",
+    "non_disponible",
+    "non_conforme",
+    "verifier_expediteur",
+    "non_serieux",
+    "autre",
+  ]) {
+    await db.execute({
+      sql: `
+        INSERT INTO navex_shipment_events (
+          shipment_code, dedupe_key, motif_category
+        ) VALUES (?, ?, ?)
+      `,
+      args: ["345678901234", `motif-${category}`, category],
+    });
+  }
+  await assert.rejects(
+    db.execute({
+      sql: `
+        INSERT INTO navex_shipment_events (
+          shipment_code, dedupe_key, motif_category
+        ) VALUES (?, ?, ?)
+      `,
+      args: ["345678901234", "invalid-motif", "réponse brute du transporteur"],
+    }),
+    /CHECK constraint failed/
+  );
+  await assert.rejects(
+    db.execute({
+      sql: `
+        INSERT INTO navex_shipment_events (
+          shipment_code, dedupe_key, provider_status_code, provider_status_label,
+          motif_category
+        ) VALUES (?, ?, ?, ?, ?)
+      `,
+      args: [
+        "345678901234",
+        "event-1",
+        987654,
+        "État futur inconnu",
+        "non_disponible",
+      ],
+    }),
+    /UNIQUE constraint failed/
+  );
+  await assert.rejects(
+    db.execute({
+      sql: `
+        INSERT INTO navex_shipment_events (shipment_code, dedupe_key)
+        VALUES (?, ?)
+      `,
+      args: ["000000000000", "missing-shipment-event"],
+    }),
+    /FOREIGN KEY constraint failed/
+  );
+
+  const association = {
+    sql: `
+      INSERT INTO navex_order_shipment_associations (
+        order_id, shipment_code, association_status,
+        associated_by, association_reason
+      ) VALUES (?, ?, ?, ?, ?)
+    `,
+  };
+  await db.execute({
+    ...association,
+    args: [31, "345678901234", "candidate", "admin", "Possible order match"],
+  });
+  await db.execute({
+    ...association,
+    args: [31, "456789012345", "candidate", "admin", "Another possible match"],
+  });
+  await db.execute({
+    ...association,
+    args: [31, "345678901234", "confirmed", "admin", "Manual reconciliation"],
+  });
+  await assert.rejects(
+    db.execute({
+      ...association,
+      args: [31, "456789012345", "confirmed", "admin", "Second active shipment"],
+    }),
+    /UNIQUE constraint failed/
+  );
+  await assert.rejects(
+    db.execute({
+      ...association,
+      args: [99999, "456789012345", "confirmed", "admin", "Missing order"],
+    }),
+    /FOREIGN KEY constraint failed/
+  );
+  await db.execute(`
+    INSERT INTO orders (
+      name, address, city, governorate, phone, phone2,
+      product_id, designation, qty, item_price, delivery_fee, total
+    ) VALUES ('Second order', 'A', 'B', 'C', '22223333', '',
+      'prod-2', 'Item', 1, 15, 8, 23)
+  `);
+  await assert.rejects(
+    db.execute({
+      ...association,
+      args: [32, "345678901234", "confirmed", "admin", "Second active order"],
+    }),
+    /UNIQUE constraint failed/
+  );
+
+  await assert.rejects(
+    db.execute("DELETE FROM orders WHERE id = 31"),
+    /FOREIGN KEY constraint failed/
+  );
+  await assert.rejects(
+    db.execute("DELETE FROM navex_shipments WHERE code = '345678901234'"),
+    /FOREIGN KEY constraint failed/
+  );
+  await db.execute(`
+    UPDATE navex_order_shipment_associations
+    SET association_status = 'closed',
+        closed_at = '2026-10-04 10:00:00',
+        closed_by = 'admin',
+        closure_reason = 'Reconciled as completed'
+    WHERE order_id = 31 AND shipment_code = '345678901234'
+  `);
+  await db.execute({
+    ...association,
+    args: [31, "456789012345", "confirmed", "admin", "New reviewed shipment"],
+  });
+  await db.execute({
+    ...association,
+    args: [32, "345678901234", "confirmed", "admin", "Reviewed reassignment"],
+  });
+  await verifyNavexShipmentTracking(db);
+});
+
+test("cleanup deletion rolls back completely when shipment association or activity restricts order deletion", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  await db.execute("PRAGMA foreign_keys = ON");
+  await applyPendingMigrations(db);
+  await db.execute(
+    "INSERT INTO order_edit_log (id, order_id, before_json, after_json) VALUES (1, 31, '{}', '{}')"
+  );
+  await db.execute(
+    "INSERT INTO order_activity (id, order_id, event_type, actor_type) VALUES (1, 31, 'order_updated', 'staff')"
+  );
+  await db.execute(
+    "INSERT INTO navex_shipments (code) VALUES ('567890123456')"
+  );
+  await db.execute({
+    sql: `
+      INSERT INTO navex_order_shipment_associations (
+        order_id, shipment_code, association_status,
+        associated_by, association_reason
+      ) VALUES (31, '567890123456', 'confirmed', 'admin', 'Reviewed match')
+    `,
+  });
+  const tables = [
+    "orders",
+    "order_items",
+    "order_edit_log",
+    "order_activity",
+    "navex_order_shipment_associations",
+  ];
+  const before = {};
+  for (const table of tables) {
+    before[table] = Number(
+      (await db.execute(`SELECT COUNT(*) AS count FROM "${table}"`)).rows[0]
+        .count
+    );
+  }
+
+  const tx = await db.transaction("write");
+  let deletionError;
+  try {
+    await tx.execute({
+      sql: "DELETE FROM order_edit_log WHERE order_id = ?",
+      args: [31],
+    });
+    await tx.execute({
+      sql: "DELETE FROM order_items WHERE order_id = ?",
+      args: [31],
+    });
+    await tx.execute({
+      sql: "DELETE FROM orders WHERE id = ?",
+      args: [31],
+    });
+    await tx.commit();
+  } catch (error) {
+    deletionError = error;
+    await tx.rollback();
+  }
+  assert.match(String(deletionError), /FOREIGN KEY constraint failed/);
+  for (const table of tables) {
+    assert.equal(
+      Number(
+        (await db.execute(`SELECT COUNT(*) AS count FROM "${table}"`)).rows[0]
+          .count
+      ),
+      before[table],
+      `${table} rows changed despite rollback`
+    );
+  }
+});
+
 test("remote targets require explicit opt-in, exact host, and a terminal", async () => {
   const env = {
     MIGRATION_DATABASE_URL: "https://db-example.turso.io",
@@ -1106,10 +1803,14 @@ test("the plan is static SQL and target parsing uses only migration variables", 
     "0000_baseline",
     "0001_central_order_foundation",
     "0002_order_archival",
+    "0003_navex_shipment_tracking",
   ]);
   assert.ok(plan[1].sql.some((sql) => sql.includes("legacy_unknown")));
   assert.ok(plan[2].sql.includes("ALTER TABLE orders ADD COLUMN archived_at TEXT"));
   assert.ok(plan[2].sql.some((sql) => sql.includes("idx_orders_archived_at")));
+  assert.ok(
+    plan[3].sql.some((sql) => sql.includes("navex_shipment_events"))
+  );
   const target = resolveMigrationTarget(
     {
       MIGRATION_DATABASE_URL: "file:./synthetic.db",

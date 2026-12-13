@@ -98,7 +98,6 @@ export default async function AdminOrdersPage() {
     result,
     reviewResult,
     exportCountResult,
-    oldExportedResult,
     batchesResult,
   ] = await Promise.all([
     db.execute("SELECT * FROM orders ORDER BY id DESC LIMIT 200"),
@@ -118,30 +117,6 @@ export default async function AdminOrdersPage() {
           AND duplicate_status IN (${EXPORTABLE_ORDER_STATUSES.map(() => "?").join(", ")})
       `,
       args: [...EXPORTABLE_ORDER_STATUSES],
-    }),
-    db.execute(`
-      SELECT COUNT(*) AS count
-      FROM orders AS candidate
-      WHERE candidate.import_confirmed_at IS NOT NULL
-        AND datetime(candidate.import_confirmed_at) <= datetime('now', '-30 days')
-        AND candidate.duplicate_status = 'normal'
-        AND candidate.duplicate_of IS NULL
-        AND NOT EXISTS (
-          SELECT 1
-          FROM orders AS referencing_order
-          WHERE referencing_order.duplicate_of = candidate.id
-        )
-        AND NOT EXISTS (
-          SELECT 1
-          FROM order_review_history AS history
-          WHERE history.order_id = candidate.id
-             OR history.previous_duplicate_of = candidate.id
-             OR history.duplicate_of = candidate.id
-        )
-    `).catch((error) => {
-      if (!isMissingExportBatchSchema(error)) throw error;
-      console.warn("Export-batch migration is required for cleanup status.");
-      return null;
     }),
     db
       .execute(
@@ -364,9 +339,6 @@ export default async function AdminOrdersPage() {
   const exportCount = Number(
     (exportCountResult.rows[0] as unknown as { count?: number })?.count ?? 0
   );
-  const oldExportedCount = Number(
-    (oldExportedResult?.rows[0] as unknown as { count?: number })?.count ?? 0
-  );
   const batches = (batchesResult?.rows ?? []).map((row) => {
     const value = row as unknown as Record<string, unknown>;
     return {
@@ -497,7 +469,7 @@ export default async function AdminOrdersPage() {
 
       <NavexSyncPanel />
 
-      <OldExportedOrdersCleanup count={oldExportedCount} />
+      <OldExportedOrdersCleanup />
 
       <OrderReviewQueue orders={pendingReviewOrders} />
       

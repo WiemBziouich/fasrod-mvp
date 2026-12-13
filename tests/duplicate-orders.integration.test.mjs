@@ -1695,6 +1695,18 @@ test(
         false,
         "Synthetic eligible cleanup"
       );
+      await db.execute(`CREATE TABLE IF NOT EXISTS navex_parcels (
+        code TEXT PRIMARY KEY,
+        phone TEXT NOT NULL,
+        phone2 TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL,
+        order_id INTEGER
+      )`);
+      await db.execute({
+        sql: `INSERT INTO navex_parcels (code, phone, state, order_id)
+              VALUES (?, ?, 'other', ?)`,
+        args: ["999999999997", "27000001", cleanupEligible],
+      });
       await db.execute({
         sql: `
           INSERT INTO order_edit_log (order_id, before_json, after_json)
@@ -1747,15 +1759,35 @@ test(
         { method: "POST", headers: { Authorization: adminAuthorization } }
       );
       t.diagnostic(`Admin cleanup returned ${cleanupResponse.status}.`);
-      assert.equal(cleanupResponse.status, 200);
-      assert.equal((await cleanupResponse.json()).deleted, 2);
+      assert.equal(cleanupResponse.status, 410);
+      assert.deepEqual(await cleanupResponse.json(), {
+        error: "permanent_cleanup_disabled",
+        message:
+          "Permanent order cleanup is temporarily disabled pending shipment-aware retention.",
+      });
+      const cleanupPageResponse = await fetchTest(
+        `${baseUrl}/admin/commandes`,
+        { headers: { Authorization: adminAuthorization } }
+      );
+      assert.equal(cleanupPageResponse.status, 200);
+      const cleanupPage = await cleanupPageResponse.text();
+      assert.match(
+        cleanupPage,
+        /Suppression permanente temporairement désactivée/
+      );
+      assert.doesNotMatch(
+        cleanupPage,
+        /Supprimer ces anciennes commandes|Télécharger la sauvegarde CSV/
+      );
       for (const id of [
         cleanupPending,
         cleanupDuplicate,
         cleanupReferenced,
         cleanupReference,
         cleanupInHistory,
+        cleanupEligible,
         cleanupUnconfirmed,
+        cleanupConfirmedWithoutExportMarker,
       ]) {
         assert.ok(
           (
@@ -1773,7 +1805,7 @@ test(
             args: [cleanupEligible],
           })
         ).rows[0].n,
-        0
+        1
       );
       assert.equal(
         (
@@ -1782,7 +1814,7 @@ test(
             args: [cleanupEligible],
           })
         ).rows.length,
-        0
+        1
       );
       assert.equal(
         Number(
@@ -1793,7 +1825,7 @@ test(
             })
           ).rows[0].n
         ),
-        0
+        1
       );
       assert.equal(
         (
@@ -1802,7 +1834,29 @@ test(
             args: [cleanupConfirmedWithoutExportMarker],
           })
         ).rows.length,
-        0
+        1
+      );
+      assert.equal(
+        Number(
+          (
+            await db.execute({
+              sql: "SELECT COUNT(*) AS n FROM order_review_history WHERE order_id = ?",
+              args: [cleanupInHistory],
+            })
+          ).rows[0].n
+        ),
+        1
+      );
+      assert.equal(
+        Number(
+          (
+            await db.execute({
+              sql: "SELECT COUNT(*) AS n FROM navex_parcels WHERE order_id = ?",
+              args: [cleanupEligible],
+            })
+          ).rows[0].n
+        ),
+        1
       );
       const cleanupEligiblePublic = await insertCleanupOrder(
         "normal",
@@ -1818,8 +1872,12 @@ test(
         }
       );
       t.diagnostic(`Public cleanup returned ${publicCleanupResponse.status}.`);
-      assert.equal(publicCleanupResponse.status, 200);
-      assert.equal((await publicCleanupResponse.json()).deleted, 1);
+      assert.equal(publicCleanupResponse.status, 410);
+      assert.deepEqual(await publicCleanupResponse.json(), {
+        error: "permanent_cleanup_disabled",
+        message:
+          "Permanent order cleanup is temporarily disabled pending shipment-aware retention.",
+      });
       assert.equal(
         (
           await db.execute({
@@ -1827,7 +1885,7 @@ test(
             args: [cleanupEligiblePublic],
           })
         ).rows[0].n,
-        0
+        1
       );
       assert.equal(
         (
@@ -1836,7 +1894,7 @@ test(
             args: [cleanupEligiblePublic],
           })
         ).rows.length,
-        0
+        1
       );
       assert.equal(
         (
@@ -1847,7 +1905,7 @@ test(
         ).rows[0].n,
         1
       );
-      t.diagnostic("Both cleanup routes preserved protected orders and removed only eligible rows.");
+      t.diagnostic("Both cleanup routes refused deletion and preserved all related records.");
     } finally {
       if (serverProcess) await stopServer(serverProcess);
       await db.close();
