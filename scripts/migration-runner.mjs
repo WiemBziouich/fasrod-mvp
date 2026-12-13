@@ -477,6 +477,7 @@ export async function inspectBaselineSchema(db) {
         columns
       );
     } catch (error) {
+      if (db.closed === true) throw error;
       errors.push(error instanceof Error ? error.message : String(error));
     }
   }
@@ -1584,6 +1585,7 @@ export async function checkDatabaseReadOnly(db) {
     try {
       await inspectBaselineSchema(tx);
     } catch (error) {
+      if (tx.closed === true) throw error;
       if (!(error instanceof Error)) throw error;
       const details = error.message.split("\n").slice(1);
       errors.push(
@@ -1802,6 +1804,89 @@ export function redactMigrationSecrets(message, env) {
     }
   }
   return redacted;
+}
+
+export function safeMigrationErrorMessage(error, env) {
+  const message =
+    error instanceof Error ? error.message : "Unexpected migration error.";
+  return redactMigrationSecrets(message, env)
+    .replace(/\b(?:https?|wss?|file|libsql):\/\/[^\s"'<>]+/gi, "[redacted-url]")
+    .replace(
+      /\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?[^\r\n,}]+/gi,
+      "[redacted-header]"
+    )
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, "[redacted]");
+}
+
+function safeDiagnosticField(value, env) {
+  if (typeof value !== "string") return null;
+  const redacted = redactMigrationSecrets(value, env);
+  if (redacted !== value || !/^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+function migrationErrorType(name, code) {
+  if (/^(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|EAI_NONAME)$/.test(code ?? "")) {
+    return "dns";
+  }
+  if (/^(?:CERT_|ERR_TLS_|ERR_SSL_|DEPTH_ZERO_|UNABLE_TO_VERIFY)/.test(code ?? "")) {
+    return "tls";
+  }
+  if (/^(?:ECONN|EHOST|ENET|EPIPE|ETIMEDOUT|UND_ERR_(?:CONNECT|SOCKET))/.test(code ?? "")) {
+    return "socket";
+  }
+  if (name === "TypeError") return "fetch";
+  if (
+    name === "ResponseError" ||
+    name === "HttpServerError" ||
+    code === "SERVER_ERROR"
+  ) {
+    return "http";
+  }
+  if (
+    name === "LibsqlError" ||
+    code?.startsWith("HRANA_") ||
+    code?.startsWith("SQLITE_")
+  ) {
+    return "database";
+  }
+  return "other";
+}
+
+export function formatSafeErrorCauseChain(error, env) {
+  if (
+    error === null ||
+    typeof error !== "object" ||
+    !("cause" in error) ||
+    error.cause == null
+  ) {
+    return [];
+  }
+
+  const lines = [];
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (current === null || typeof current !== "object" || seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+
+    const name = safeDiagnosticField(current.name, env) ?? "Error";
+    const code = safeDiagnosticField(current.code, env);
+    const syscall = safeDiagnosticField(current.syscall, env);
+    const type = migrationErrorType(name, code);
+    const fields = [`name=${name}`];
+    if (code) fields.push(`code=${code}`);
+    if (syscall) fields.push(`syscall=${syscall}`);
+    fields.push(`type=${type}`);
+    lines.push(`cause[${depth}]: ${fields.join(" ")}`);
+
+    current = current.cause;
+  }
+  return lines;
 }
 
 export { migrationChecksum };

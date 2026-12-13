@@ -3,10 +3,11 @@ import {
   applyPendingMigrations,
   checkDatabaseReadOnly,
   confirmRemoteTarget,
+  formatSafeErrorCauseChain,
   getMigrationStatus,
   migrationPlan,
-  redactMigrationSecrets,
   resolveMigrationTarget,
+  safeMigrationErrorMessage,
   verifyDatabase,
 } from "./migration-runner.mjs";
 
@@ -138,10 +139,10 @@ async function main() {
 }
 
 main().catch((error) => {
-  const message = redactMigrationSecrets(
-    error instanceof Error ? error.message : "Unexpected migration error.",
-    process.env
-  );
+  const message = safeMigrationErrorMessage(error, process.env);
   console.error(`Migration command stopped: ${message}`);
+  for (const diagnostic of formatSafeErrorCauseChain(error, process.env)) {
+    console.error(`Migration diagnostic: ${diagnostic}`);
+  }
   process.exitCode = 1;
 });

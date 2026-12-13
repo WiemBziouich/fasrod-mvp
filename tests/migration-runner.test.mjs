@@ -13,12 +13,14 @@ import {
   confirmRemoteTarget,
   currentDataFingerprints,
   discoverMigrations,
+  formatSafeErrorCauseChain,
   getMigrationStatus,
   migrationChecksum,
   migrationChecksumFromContents,
   migrationPlan,
   redactMigrationSecrets,
   resolveMigrationTarget,
+  safeMigrationErrorMessage,
   verifyDatabase,
   verifyNavexShipmentTracking,
   verifyOrderArchival,
@@ -408,6 +410,38 @@ function createReadOnlyClientSpy(db) {
   };
 }
 
+function createTransactionClosingClient(db, shouldClose, failure) {
+  const statements = [];
+  return {
+    statements,
+    client: {
+      transaction: async (mode) => {
+        const transaction = await db.transaction(mode);
+        let closedByFailure = false;
+        return {
+          get closed() {
+            return closedByFailure || transaction.closed;
+          },
+          execute: async (statement) => {
+            const sql = typeof statement === "string" ? statement : statement.sql;
+            statements.push(String(sql).trim());
+            if (shouldClose(String(sql).trim())) {
+              closedByFailure = true;
+              throw failure;
+            }
+            if (closedByFailure) {
+              throw new Error("Unexpected query after transaction closure.");
+            }
+            return transaction.execute(statement);
+          },
+          commit: () => transaction.commit(),
+          rollback: () => transaction.rollback(),
+        };
+      },
+    },
+  };
+}
+
 async function recordBaseline(db, metadata, checksum = null) {
   await db.execute(ledgerSql);
   await db.execute({
@@ -614,6 +648,42 @@ test("read-only check reports schema discrepancies and still returns safe counts
   assert.equal(result.ok, false);
   assert.ok(result.errors.some((error) => error.includes("orders.name")));
   assert.deepEqual(result.counts, { orders: "1", order_items: "1" });
+});
+
+test("read-only check preserves inspection errors when the transaction closes", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const originalError = new Error("Synthetic transaction begin failure.");
+  const spy = createTransactionClosingClient(
+    db,
+    (sql) => sql.includes("FROM sqlite_master"),
+    originalError
+  );
+
+  await assert.rejects(
+    checkDatabaseReadOnly(spy.client),
+    (error) => error === originalError
+  );
+  assert.equal(spy.statements.length, 1);
+});
+
+test("unique-constraint inspection does not continue after its transaction closes", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const originalError = new Error("Synthetic unique-index inspection failure.");
+  const spy = createTransactionClosingClient(
+    db,
+    (sql) => /^PRAGMA index_xinfo\(/i.test(sql),
+    originalError
+  );
+
+  await assert.rejects(
+    checkDatabaseReadOnly(spy.client),
+    (error) => error === originalError
+  );
+  const failureIndex = spy.statements.findIndex(
+    (sql) => /^PRAGMA index_xinfo\(/i.test(sql)
+  );
+  assert.notEqual(failureIndex, -1);
+  assert.equal(spy.statements.length, failureIndex + 1);
 });
 
 test("status, plan, verify and check use only read-only SQL operations", async (t) => {
@@ -1813,6 +1883,67 @@ test("migration errors redact configured URL and auth token", () => {
   );
   assert.equal(redacted.includes(env.MIGRATION_DATABASE_URL), false);
   assert.equal(redacted.includes(env.MIGRATION_AUTH_TOKEN), false);
+});
+
+test("safe error diagnostics report bounded DNS, TLS, and socket cause details", () => {
+  const socketError = Object.assign(new Error("socket details"), {
+    code: "ECONNRESET",
+    syscall: "read",
+  });
+  socketError.cause = Object.assign(new Error("beyond diagnostic limit"), {
+    code: "EPIPE",
+    syscall: "write",
+  });
+  const tlsError = Object.assign(new Error("certificate details"), {
+    code: "CERT_HAS_EXPIRED",
+    syscall: "connect",
+    cause: socketError,
+  });
+  const dnsError = Object.assign(new Error("resolver details"), {
+    code: "ENOTFOUND",
+    syscall: "getaddrinfo",
+    cause: tlsError,
+  });
+  const error = new TypeError("fetch failed", { cause: dnsError });
+
+  const diagnostics = formatSafeErrorCauseChain(error, {});
+
+  assert.equal(diagnostics.length, 4);
+  assert.match(diagnostics[0], /name=TypeError type=fetch/);
+  assert.match(diagnostics[1], /code=ENOTFOUND syscall=getaddrinfo type=dns/);
+  assert.match(diagnostics[2], /code=CERT_HAS_EXPIRED syscall=connect type=tls/);
+  assert.match(diagnostics[3], /code=ECONNRESET syscall=read type=socket/);
+  assert.ok(diagnostics.every((line) => !/details|fetch failed/.test(line)));
+  assert.deepEqual(formatSafeErrorCauseChain(new Error("normal failure"), {}), []);
+});
+
+test("safe error output redacts URLs, authorization values, and secret-like fields", () => {
+  const env = {
+    MIGRATION_DATABASE_URL: "https://db.example.invalid",
+    MIGRATION_AUTH_TOKEN: "synthetic-secret-token",
+  };
+  const cause = Object.assign(
+    new Error(
+      `Authorization: Bearer ${env.MIGRATION_AUTH_TOKEN} ${env.MIGRATION_DATABASE_URL}`
+    ),
+    {
+      code: env.MIGRATION_AUTH_TOKEN,
+      syscall: "connect",
+    }
+  );
+  const error = new Error(
+    `Request failed for ${env.MIGRATION_DATABASE_URL}; Authorization: Basic ${env.MIGRATION_AUTH_TOKEN}`,
+    { cause }
+  );
+  const message = safeMigrationErrorMessage(error, env);
+  const diagnostics = formatSafeErrorCauseChain(error, env).join("\n");
+  const output = `${message}\n${diagnostics}`;
+
+  assert.equal(output.includes(env.MIGRATION_DATABASE_URL), false);
+  assert.equal(output.includes(env.MIGRATION_AUTH_TOKEN), false);
+  assert.doesNotMatch(output, /Authorization|Bearer|Basic/);
+  assert.match(diagnostics, /name=Error syscall=connect type=other/);
+  assert.doesNotMatch(diagnostics, /code=/);
 });
 
 test("short auth tokens are redacted without corrupting unrelated error text", () => {
