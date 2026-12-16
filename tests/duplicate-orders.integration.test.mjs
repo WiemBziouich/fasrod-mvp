@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { createClient } from "@libsql/client";
 import { fileURLToPath } from "node:url";
+import {
+  fetchTest,
+  removeTemporaryDirectory,
+} from "./helpers/local-integration-utils.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const localMigration = resolve(
@@ -55,13 +59,6 @@ function safeEnvironment(extra = {}) {
   return Object.fromEntries(
     Object.entries(env).filter(([, value]) => value !== undefined)
   );
-}
-
-function fetchTest(url, options = {}) {
-  return fetch(url, {
-    ...options,
-    signal: AbortSignal.timeout(20_000),
-  });
 }
 
 async function unusedPort() {
@@ -1910,17 +1907,12 @@ test(
       if (serverProcess) await stopServer(serverProcess);
       await db.close();
       process.chdir(originalCwd);
-      for (let attempt = 0; attempt < 10; attempt += 1) {
-        try {
-          await rm(tempRoot, { recursive: true, force: true });
-          break;
-        } catch (error) {
-          if (attempt === 9) {
-            t.diagnostic(`Could not remove isolated test directory: ${error.message}`);
-          } else {
-            await new Promise((resolveWait) => setTimeout(resolveWait, 300));
-          }
-        }
+      try {
+        await removeTemporaryDirectory(tempRoot);
+      } catch (error) {
+        t.diagnostic(
+          `Could not remove isolated test directory after bounded retries (${error.code ?? error.name}).`
+        );
       }
     }
   }

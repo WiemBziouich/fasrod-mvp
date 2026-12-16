@@ -1,0 +1,14 @@
+{
+  "status": 1,
+  "total": 3,
+  "colis": [
+    {
+      "code_barre": "NVX-TEST-DUP",
+      "designation": "First record"
+    },
+    {
+      "code_barre": " NVX-TEST-DUP ",
+      "designation": "Second record"
+    }
+  ]
+}

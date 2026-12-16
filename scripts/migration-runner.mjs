@@ -22,6 +22,9 @@ const MIGRATIONS = discoverMigrations(
   MIGRATION_REGISTRY
 );
 const BASELINE_VERSION = baseline.version;
+const COMPATIBLE_BASELINE_CHECKSUMS = new Set([
+  "331cb3083e08913bbec574cb30a31a8d13c1e68861c6866f5eba3774a9ae4891",
+]);
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function discoverMigrations(directory, registry) {
@@ -878,6 +881,7 @@ export async function getMigrationStatus(db) {
     const { checksum, legacyWindowsChecksum } =
       await migrationChecksumDetails(migration);
     const row = byVersion.get(migration.version);
+    const recordedChecksum = row ? String(row.checksum) : null;
     migrations.push({
       version: migration.version,
       name: migration.name,
@@ -886,7 +890,10 @@ export async function getMigrationStatus(db) {
       appliedAt: row ? String(row.applied_at) : null,
       nameMatches: row ? String(row.name) === migration.name : null,
       checksumMatches: row
-        ? [checksum, legacyWindowsChecksum].includes(String(row.checksum))
+        ? recordedChecksum === checksum ||
+          recordedChecksum === legacyWindowsChecksum ||
+          (migration.version === BASELINE_VERSION &&
+            COMPATIBLE_BASELINE_CHECKSUMS.has(recordedChecksum))
         : null,
       metadata: row?.metadata_json
         ? JSON.parse(String(row.metadata_json))

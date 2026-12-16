@@ -45,6 +45,8 @@ const registeredMigrations = new Map([
   ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
 ]);
 const EXPECTED_BASELINE_CHECKSUM =
+  "3565010fcb686529e1ce3bdcceb099fe406344115e7186ada1b933dcb7182475";
+const PREVIOUS_BASELINE_CHECKSUM =
   "331cb3083e08913bbec574cb30a31a8d13c1e68861c6866f5eba3774a9ae4891";
 
 async function createMigrationDirectory(t, filenames) {
@@ -68,6 +70,7 @@ async function createSyntheticDatabase(t, {
   flaggedPhoneUnique = true,
   unexpectedRequiredColumn = false,
   orderItemsForeignKey = false,
+  orderItemsChecks = "valid",
 } = {}) {
   const db = createClient({ url: "file::memory:", intMode: "bigint" });
   const statusCheck = duplicateStatusCheck === "valid"
@@ -87,6 +90,26 @@ async function createSyntheticDatabase(t, {
   const optionalReviewAction = includeReviewColumns
     ? ", review_action TEXT NOT NULL DEFAULT ''"
     : "";
+  const orderItemChecks = {
+    valid: {
+      qty: " CHECK (qty >= 1)",
+      unitPrice: " CHECK (unit_price >= 0)",
+      lineTotal: " CHECK (line_total >= 0)",
+      extra: "",
+    },
+    missing: {
+      qty: " CHECK (qty >= 1)",
+      unitPrice: "",
+      lineTotal: " CHECK (line_total >= 0)",
+      extra: "",
+    },
+    extra: {
+      qty: " CHECK (qty >= 1)",
+      unitPrice: " CHECK (unit_price >= 0)",
+      lineTotal: " CHECK (line_total >= 0)",
+      extra: ", CHECK (qty < 1000)",
+    },
+  }[orderItemsChecks];
   const historyStatusCheck = historyCheck
     ? "CHECK (new_status IN ('normal', 'pending_review', 'confirmed_new', 'confirmed_duplicate'))"
     : "";
@@ -111,8 +134,9 @@ async function createSyntheticDatabase(t, {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         order_id INTEGER NOT NULL${orderItemsForeignKey ? " REFERENCES orders(id)" : ""},
         product_id TEXT NOT NULL, product_name TEXT NOT NULL, color TEXT NOT NULL,
-        size TEXT NOT NULL, qty INTEGER NOT NULL, unit_price REAL NOT NULL,
-        line_total REAL NOT NULL
+        size TEXT NOT NULL, qty INTEGER NOT NULL${orderItemChecks.qty},
+        unit_price REAL NOT NULL${orderItemChecks.unitPrice},
+        line_total REAL NOT NULL${orderItemChecks.lineTotal}${orderItemChecks.extra}
       )
     `,
     products: `
@@ -610,6 +634,25 @@ test("baseline rejects missing or incompatible authoritative constraints", async
   );
 });
 
+test("baseline requires exactly the three production order-item CHECK constraints", async (t) => {
+  const valid = await createSyntheticDatabase(t, { orderItemsChecks: "valid" });
+  await assert.doesNotReject(applyPendingMigrations(valid));
+
+  const missing = await createSyntheticDatabase(t, {
+    orderItemsChecks: "missing",
+  });
+  await assert.rejects(
+    applyPendingMigrations(missing),
+    /order_items: required CHECK constraint is missing/
+  );
+
+  const extra = await createSyntheticDatabase(t, { orderItemsChecks: "extra" });
+  await assert.rejects(
+    applyPendingMigrations(extra),
+    /order_items: incompatible or unexpected CHECK constraint/
+  );
+});
+
 test("baseline rejects an unexpected required column without a default", async (t) => {
   const db = await createSyntheticDatabase(t, {
     unexpectedRequiredColumn: true,
@@ -1021,6 +1064,17 @@ test("a baseline checksum mismatch is detected before foundation DDL", async (t)
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customers'"
   );
   assert.equal(customers.rows.length, 0);
+});
+
+test("the previous baseline checksum remains compatible after tightening its schema checks", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const metadata = await captureBaseline(db);
+  await recordBaseline(db, metadata, PREVIOUS_BASELINE_CHECKSUM);
+
+  const status = await applyPendingMigrations(db);
+
+  assert.equal(status[0].checksumMatches, true);
+  assert.equal(status.every((migration) => migration.applied), true);
 });
 
 test("verify refuses a baseline ledger with pending migrations", async (t) => {
