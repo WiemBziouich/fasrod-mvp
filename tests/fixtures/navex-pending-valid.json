@@ -1,0 +1,14 @@
+{
+  "status": 1,
+  "total": 2,
+  "colis": [
+    {
+      "code_barre": "  NVX-TEST-001  ",
+      "designation": "Fixture item",
+      "prix": 125
+    },
+    {
+      "code_barre": "NVX-TEST-002"
+    }
+  ]
+}
