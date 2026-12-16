@@ -12,11 +12,14 @@ import {
   confirmRemoteTarget,
   currentDataFingerprints,
   discoverMigrations,
+  formatSafeErrorCauseChain,
   getMigrationStatus,
+  inspectMigrationAuthToken,
   migrationChecksum,
   migrationPlan,
   redactMigrationSecrets,
   resolveMigrationTarget,
+  safeMigrationErrorMessage,
   verifyDatabase,
   verifyNavexShipmentTracking,
   verifyOrderArchival,
@@ -1747,6 +1750,58 @@ test("remote targets require explicit opt-in, exact host, and a terminal", async
   await confirmRemoteTarget(target, input, output);
 });
 
+test("migration token diagnostics report format without exposing values", () => {
+  const validToken = "synthetic.token_123~+/==";
+  const diagnostics = inspectMigrationAuthToken(validToken);
+
+  assert.deepEqual(diagnostics, {
+    present: true,
+    length: validToken.length,
+    hasBearerPrefix: false,
+    hasLeadingOrTrailingWhitespace: false,
+    hasWhitespace: false,
+    hasControlCharacters: false,
+    asciiOnly: true,
+    bearerTokenCharactersOnly: true,
+    valid: true,
+  });
+  assert.equal(JSON.stringify(diagnostics).includes(validToken), false);
+
+  const invalidTokens = [
+    ["empty", "", "present", false],
+    ["Bearer prefix", "Bearer synthetic-token", "hasBearerPrefix", true],
+    [
+      "surrounding whitespace",
+      " synthetic-token",
+      "hasLeadingOrTrailingWhitespace",
+      true,
+    ],
+    ["newline", "synthetic-token\r\n", "hasControlCharacters", true],
+    ["non-ASCII", "synthetic\u200btoken", "asciiOnly", false],
+    ["invalid punctuation", "synthetic*token", "bearerTokenCharactersOnly", false],
+  ];
+  for (const [label, token, failedCheck, expected] of invalidTokens) {
+    const result = inspectMigrationAuthToken(token);
+    assert.equal(result.valid, false, label);
+    assert.equal(result[failedCheck], expected, label);
+    if (token) assert.equal(JSON.stringify(result).includes(token), false, label);
+  }
+});
+
+test("remote target rejects malformed auth tokens before client creation", () => {
+  assert.throws(
+    () =>
+      resolveMigrationTarget(
+        {
+          MIGRATION_DATABASE_URL: "https://db-example.turso.io",
+          MIGRATION_AUTH_TOKEN: "synthetic token",
+        },
+        ["--remote", "--expect-host", "db-example.turso.io"]
+      ),
+    /invalid formatting.*token-check/
+  );
+});
+
 test("remote HTTP and non-HTTPS URLs are rejected without connecting", () => {
   assert.throws(
     () =>
@@ -1783,6 +1838,94 @@ test("migration errors redact configured URL and auth token", () => {
   );
   assert.equal(redacted.includes(env.MIGRATION_DATABASE_URL), false);
   assert.equal(redacted.includes(env.MIGRATION_AUTH_TOKEN), false);
+});
+
+test("safe error diagnostics report bounded DNS, TLS, and socket cause details", () => {
+  const socketError = Object.assign(new Error("socket details"), {
+    code: "ECONNRESET",
+    syscall: "read",
+  });
+  socketError.cause = Object.assign(new Error("beyond diagnostic limit"), {
+    code: "EPIPE",
+    syscall: "write",
+  });
+  const tlsError = Object.assign(new Error("certificate details"), {
+    code: "CERT_HAS_EXPIRED",
+    syscall: "connect",
+    cause: socketError,
+  });
+  const dnsError = Object.assign(new Error("resolver details"), {
+    code: "ENOTFOUND",
+    syscall: "getaddrinfo",
+    cause: tlsError,
+  });
+  const error = new TypeError("fetch failed", { cause: dnsError });
+
+  const diagnostics = formatSafeErrorCauseChain(error, {});
+
+  assert.equal(diagnostics.length, 4);
+  assert.match(diagnostics[0], /name=TypeError message="fetch failed" type=fetch/);
+  assert.match(
+    diagnostics[1],
+    /message="resolver details" code=ENOTFOUND syscall=getaddrinfo type=dns/
+  );
+  assert.match(
+    diagnostics[2],
+    /message="certificate details" code=CERT_HAS_EXPIRED syscall=connect type=tls/
+  );
+  assert.match(
+    diagnostics[3],
+    /message="socket details" code=ECONNRESET syscall=read type=socket/
+  );
+  assert.ok(
+    diagnostics.every((line) => !line.includes("beyond diagnostic limit"))
+  );
+  assert.deepEqual(formatSafeErrorCauseChain(new Error("normal failure"), {}), []);
+});
+
+test("safe error output redacts URLs, authorization values, and secret-like fields", () => {
+  const env = {
+    MIGRATION_DATABASE_URL: "https://db.example.invalid",
+    MIGRATION_AUTH_TOKEN: "synthetic-secret-token",
+  };
+  const cause = Object.assign(
+    new Error(
+      `Authorization: Bearer ${env.MIGRATION_AUTH_TOKEN} ${env.MIGRATION_DATABASE_URL}`
+    ),
+    {
+      code: env.MIGRATION_AUTH_TOKEN,
+      syscall: "connect",
+    }
+  );
+  const error = new Error(
+    `Request failed for ${env.MIGRATION_DATABASE_URL}; Authorization: Basic ${env.MIGRATION_AUTH_TOKEN}`,
+    { cause }
+  );
+  const message = safeMigrationErrorMessage(error, env);
+  const diagnostics = formatSafeErrorCauseChain(error, env).join("\n");
+  const output = `${message}\n${diagnostics}`;
+
+  assert.equal(output.includes(env.MIGRATION_DATABASE_URL), false);
+  assert.equal(output.includes(env.MIGRATION_AUTH_TOKEN), false);
+  assert.doesNotMatch(output, /Authorization|Bearer|Basic/);
+  assert.match(
+    diagnostics,
+    /name=Error message="\[redacted-header\]" syscall=connect type=other/
+  );
+  assert.match(diagnostics, /message="\[redacted-header\]"/);
+  assert.doesNotMatch(diagnostics, /code=/);
+});
+
+test("safe error diagnostics truncate sanitized messages", () => {
+  const longCause = new Error("x".repeat(300));
+  const error = new Error("fetch failed", { cause: longCause });
+
+  const diagnostics = formatSafeErrorCauseChain(error, {});
+  const boundedMessage = `${"x".repeat(157)}...`;
+
+  assert.equal(diagnostics.length, 2);
+  assert.ok(diagnostics[1].includes(`message=${JSON.stringify(boundedMessage)}`));
+  assert.equal(boundedMessage.length, 160);
 });
 
 test("short auth tokens are redacted without corrupting unrelated error text", () => {

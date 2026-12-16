@@ -1650,6 +1650,29 @@ export function migrationPlan() {
   }));
 }
 
+export function inspectMigrationAuthToken(token) {
+  const value = typeof token === "string" ? token : "";
+  const diagnostics = {
+    present: value.length > 0,
+    length: value.length,
+    hasBearerPrefix: /^Bearer(?:\s|$)/i.test(value),
+    hasLeadingOrTrailingWhitespace: value !== value.trim(),
+    hasWhitespace: /\s/.test(value),
+    hasControlCharacters: /[\u0000-\u001f\u007f]/.test(value),
+    asciiOnly: /^[\x00-\x7f]*$/.test(value),
+    bearerTokenCharactersOnly: /^[A-Za-z0-9._~+/-]+=*$/.test(value),
+  };
+  diagnostics.valid =
+    diagnostics.present &&
+    !diagnostics.hasBearerPrefix &&
+    !diagnostics.hasLeadingOrTrailingWhitespace &&
+    !diagnostics.hasWhitespace &&
+    !diagnostics.hasControlCharacters &&
+    diagnostics.asciiOnly &&
+    diagnostics.bearerTokenCharactersOnly;
+  return diagnostics;
+}
+
 export function resolveMigrationTarget(env, args) {
   const urlValue = env.MIGRATION_DATABASE_URL;
   if (!urlValue) {
@@ -1706,8 +1729,14 @@ export function resolveMigrationTarget(env, args) {
   if (!expectedHost) {
     throw new Error("Remote database target refused: pass --expect-host <hostname>.");
   }
-  if (!env.MIGRATION_AUTH_TOKEN) {
+  const tokenDiagnostics = inspectMigrationAuthToken(env.MIGRATION_AUTH_TOKEN);
+  if (!tokenDiagnostics.present) {
     throw new Error("MIGRATION_AUTH_TOKEN must be set explicitly for remote targets.");
+  }
+  if (!tokenDiagnostics.valid) {
+    throw new Error(
+      "MIGRATION_AUTH_TOKEN has invalid formatting; run `node scripts/migrate.mjs token-check` for value-free diagnostics."
+    );
   }
   if (
     parsed.username ||
@@ -1775,6 +1804,100 @@ export function redactMigrationSecrets(message, env) {
     }
   }
   return redacted;
+}
+
+export function safeMigrationErrorMessage(error, env) {
+  const message =
+    error instanceof Error ? error.message : "Unexpected migration error.";
+  return redactMigrationSecrets(message, env)
+    .replace(/\b(?:https?|wss?|file|libsql):\/\/[^\s"'<>]+/gi, "[redacted-url]")
+    .replace(
+      /\b(?:proxy-)?authorization\b["']?\s*[:=]\s*["']?[^\r\n,}]+/gi,
+      "[redacted-header]"
+    )
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,;]+/gi, "[redacted]");
+}
+
+function safeDiagnosticField(value, env) {
+  if (typeof value !== "string") return null;
+  const redacted = redactMigrationSecrets(value, env);
+  if (redacted !== value || !/^[A-Za-z][A-Za-z0-9_.-]{0,39}$/.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+function safeDiagnosticMessage(error, env) {
+  const message = safeMigrationErrorMessage(error, env);
+  const maxLength = 160;
+  const bounded =
+    message.length > maxLength
+      ? `${message.slice(0, maxLength - 3)}...`
+      : message;
+  return JSON.stringify(bounded);
+}
+
+function migrationErrorType(name, code) {
+  if (/^(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|EAI_NONAME)$/.test(code ?? "")) {
+    return "dns";
+  }
+  if (/^(?:CERT_|ERR_TLS_|ERR_SSL_|DEPTH_ZERO_|UNABLE_TO_VERIFY)/.test(code ?? "")) {
+    return "tls";
+  }
+  if (/^(?:ECONN|EHOST|ENET|EPIPE|ETIMEDOUT|UND_ERR_(?:CONNECT|SOCKET))/.test(code ?? "")) {
+    return "socket";
+  }
+  if (name === "TypeError") return "fetch";
+  if (
+    name === "ResponseError" ||
+    name === "HttpServerError" ||
+    code === "SERVER_ERROR"
+  ) {
+    return "http";
+  }
+  if (
+    name === "LibsqlError" ||
+    code?.startsWith("HRANA_") ||
+    code?.startsWith("SQLITE_")
+  ) {
+    return "database";
+  }
+  return "other";
+}
+
+export function formatSafeErrorCauseChain(error, env) {
+  if (
+    error === null ||
+    typeof error !== "object" ||
+    !("cause" in error) ||
+    error.cause == null
+  ) {
+    return [];
+  }
+
+  const lines = [];
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (current === null || typeof current !== "object" || seen.has(current)) {
+      break;
+    }
+    seen.add(current);
+
+    const name = safeDiagnosticField(current.name, env) ?? "Error";
+    const message = safeDiagnosticMessage(current, env);
+    const code = safeDiagnosticField(current.code, env);
+    const syscall = safeDiagnosticField(current.syscall, env);
+    const type = migrationErrorType(name, code);
+    const fields = [`name=${name}`, `message=${message}`];
+    if (code) fields.push(`code=${code}`);
+    if (syscall) fields.push(`syscall=${syscall}`);
+    fields.push(`type=${type}`);
+    lines.push(`cause[${depth}]: ${fields.join(" ")}`);
+
+    current = current.cause;
+  }
+  return lines;
 }
 
 export { migrationChecksum };
