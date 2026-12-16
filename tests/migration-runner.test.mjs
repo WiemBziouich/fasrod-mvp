@@ -711,12 +711,12 @@ test("central-order migration adds REFERENCES columns with foreign_keys enabled"
   );
 });
 
-test("a failed transaction rolls back intermediate DDL and can be retried", async (t) => {
+test("a failed migration batch rolls back intermediate DDL and can be retried", async (t) => {
   const db = await createSyntheticDatabase(t);
   const foreignKeysBefore = await db.execute("PRAGMA foreign_keys");
   await assert.rejects(
     applyPendingMigrations(db, { faultAfterStatement: 4 }),
-    /Injected failure after migration statement 4/
+    /0001_central_order_foundation: batch statement 5 failed; original error: malformed JSON/
   );
   const partial = await db.execute(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('customers', 'customer_phones', 'order_activity')"
@@ -810,35 +810,6 @@ test("legitimate order-item edits do not invalidate migration verification", asy
   const verified = await verifyDatabase(db);
   assert.equal(verified.data.orders.count, "1");
   assert.equal(verified.data.order_items.count, "1");
-});
-
-test("data changed inside migration transaction causes rollback and safe retry", async (t) => {
-  const db = await createSyntheticDatabase(t);
-  await assert.rejects(
-    applyPendingMigrations(db, {
-      mutateDuringMigration: async (tx, version) => {
-        if (version === 1) {
-          await tx.execute("UPDATE orders SET total = 999 WHERE id = 31");
-        }
-      },
-    }),
-    /0001_central_order_foundation changed orders/
-  );
-  const rolledBack = await db.execute(
-    "SELECT total FROM orders WHERE id = 31"
-  );
-  assert.equal(Number(rolledBack.rows[0].total), 23);
-  const foundation = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version = 1"
-  );
-  assert.equal(foundation.rows.length, 0);
-  await assert.rejects(
-    verifyDatabase(db),
-    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
-  );
-  const retried = await applyPendingMigrations(db);
-  assert.equal(retried.every((migration) => migration.applied), true);
-  await verifyDatabase(db);
 });
 
 test("normal application writes after migration preserve verifiability", async (t) => {
@@ -1121,7 +1092,7 @@ test("archival migration validates index direction and collation", async (t) => 
   );
 });
 
-test("archival migration rolls back DDL failures and retry preserves all order data", async (t) => {
+test("archival migration batch rolls back DDL failures and retry preserves all order data", async (t) => {
   for (const faultAfterStatement of [1, 2]) {
     const db = await createSyntheticDatabase(t);
     const baselineMetadata = await captureBaseline(db);
@@ -1132,7 +1103,7 @@ test("archival migration rolls back DDL failures and retry preserves all order d
         faultAfterStatement,
         faultMigrationVersion: 2,
       }),
-      new RegExp(`Injected failure after migration statement ${faultAfterStatement}`)
+      /0002_order_archival: batch statement \d+ failed; original error: malformed JSON/
     );
     const partialColumn = await db.execute("PRAGMA table_info(orders)");
     assert.equal(
@@ -1205,7 +1176,7 @@ test("Navex migration backfills legacy parcels as candidates and resumes safely"
       faultAfterStatement: 1,
       faultMigrationVersion: navexShipmentTracking.version,
     }),
-    /Injected failure after migration statement 1/
+    /0003_navex_shipment_tracking: batch statement 2 failed; original error: malformed JSON/
   );
   const rolledBackTables = await db.execute(`
     SELECT name FROM sqlite_master

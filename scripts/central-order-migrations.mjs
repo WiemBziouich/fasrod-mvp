@@ -2,8 +2,8 @@ const MIGRATIONS = [
   {
     version: 1,
     name: "central-order-foundation",
-    async up(tx) {
-      const orderColumns = await tx.execute("PRAGMA table_info(orders)");
+    async statements(db) {
+      const orderColumns = await db.execute("PRAGMA table_info(orders)");
       const existingOrderColumns = new Set(
         orderColumns.rows.map((row) => String(row.name))
       );
@@ -21,7 +21,7 @@ const MIGRATIONS = [
         );
       }
 
-      const existingTables = await tx.execute(`
+      const existingTables = await db.execute(`
         SELECT name
         FROM sqlite_master
         WHERE type = 'table'
@@ -33,15 +33,16 @@ const MIGRATIONS = [
         );
       }
 
-      await tx.execute(`
+      return [
+        `
         CREATE TABLE customers (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         )
-      `);
-      await tx.execute(`
+      `,
+        `
         CREATE TABLE customer_phones (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           customer_id INTEGER NOT NULL
@@ -56,13 +57,12 @@ const MIGRATIONS = [
           created_at TEXT NOT NULL DEFAULT (datetime('now')),
           UNIQUE (customer_id, normalized_phone)
         )
-      `);
-      await tx.execute(`
+      `,
+        `
         CREATE INDEX idx_customer_phones_normalized_phone
         ON customer_phones(normalized_phone)
-      `);
-
-      await tx.execute(`
+      `,
+        `
         CREATE TABLE order_activity (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           order_id INTEGER NOT NULL
@@ -86,37 +86,30 @@ const MIGRATIONS = [
           ),
           UNIQUE (legacy_source, legacy_id)
         )
-      `);
-      await tx.execute(`
+      `,
+        `
         CREATE INDEX idx_order_activity_order_occurred_at
         ON order_activity(order_id, occurred_at)
-      `);
-      await tx.execute(`
+      `,
+        `
         ALTER TABLE orders
         ADD COLUMN customer_id INTEGER
           REFERENCES customers(id) ON DELETE RESTRICT
-      `);
-      await tx.execute(`
+      `,
+        `
         ALTER TABLE orders
         ADD COLUMN source TEXT NOT NULL DEFAULT 'legacy_unknown'
           CHECK (source IN ('website', 'instagram', 'admin', 'legacy_unknown'))
-      `);
-      await tx.execute(`
+      `,
+        `
         CREATE INDEX idx_orders_customer_id ON orders(customer_id)
-      `);
+      `,
+      ];
     },
   },
 ];
 
 const REQUIRED_LEDGER_COLUMNS = ["version", "name", "applied_at"];
-
-async function enableForeignKeys(db) {
-  await db.execute("PRAGMA foreign_keys = ON");
-  const result = await db.execute("PRAGMA foreign_keys");
-  if (Number(result.rows[0]?.foreign_keys ?? 0) !== 1) {
-    throw new Error("SQLite foreign-key enforcement could not be enabled.");
-  }
-}
 
 async function assertLedgerSchema(db) {
   const result = await db.execute("PRAGMA table_info(schema_migrations)");
@@ -155,8 +148,6 @@ async function assertFoundationSchema(db) {
 }
 
 export async function applyCentralOrderMigrations(db) {
-  await enableForeignKeys(db);
-
   const ledgerExists = await db.execute(`
     SELECT 1 AS present
     FROM sqlite_master
@@ -203,27 +194,37 @@ export async function applyCentralOrderMigrations(db) {
   for (const migration of MIGRATIONS) {
     if (appliedMigrations.has(migration.version)) continue;
 
-    const tx = await db.transaction("write");
+    const statements = await migration.statements(db);
+    statements.push({
+      sql: `
+        INSERT INTO schema_migrations (version, name)
+        VALUES (?, ?)
+      `,
+      args: [migration.version, migration.name],
+    });
     try {
-      const transactionForeignKeys = await tx.execute("PRAGMA foreign_keys");
-      if (Number(transactionForeignKeys.rows[0]?.foreign_keys ?? 0) !== 1) {
-        throw new Error(
-          "SQLite foreign-key enforcement is not enabled for the migration transaction."
-        );
-      }
-      await migration.up(tx);
-      await tx.execute({
-        sql: `
-          INSERT INTO schema_migrations (version, name)
-          VALUES (?, ?)
-        `,
-        args: [migration.version, migration.name],
-      });
-      await tx.commit();
+      await db.batch(statements, "write");
       appliedNow.push(migration.version);
     } catch (error) {
-      await tx.rollback();
-      throw error;
+      const statementIndex = Number.isInteger(error?.statementIndex)
+        ? error.statementIndex + 1
+        : null;
+      const originalError =
+        error instanceof Error && error.cause instanceof Error
+          ? error.cause
+          : error;
+      const location =
+        statementIndex == null
+          ? "statement index unavailable"
+          : `statement ${statementIndex}`;
+      const message =
+        originalError instanceof Error
+          ? originalError.message
+          : "Unexpected database error.";
+      throw new Error(
+        `${migration.name}: batch ${location} failed; original error: ${message}`,
+        { cause: error }
+      );
     }
   }
 

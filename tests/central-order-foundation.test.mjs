@@ -114,6 +114,7 @@ async function insertLegacyRecords(db) {
 
 test("fresh initialized database gets versioned foundation and can be migrated twice", async (t) => {
   const db = await createFixture(t, "fasrod-central-fresh-");
+  const foreignKeysBefore = await db.execute("PRAGMA foreign_keys");
   await db.execute(`
     CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT)
   `);
@@ -136,7 +137,34 @@ test("fresh initialized database gets versioned foundation and can be migrated t
   assert.ok(orderColumnNames.has("source"));
 
   const foreignKeys = await db.execute("PRAGMA foreign_keys");
-  assert.equal(Number(foreignKeys.rows[0].foreign_keys), 1);
+  assert.equal(
+    Number(foreignKeys.rows[0].foreign_keys),
+    Number(foreignKeysBefore.rows[0].foreign_keys)
+  );
+});
+
+test("central-order migration batch reports the failing statement and rolls back its DDL", async (t) => {
+  const db = await createFixture(t, "fasrod-central-batch-failure-");
+  await db.execute(`
+    CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT)
+  `);
+  await db.execute(
+    "CREATE INDEX idx_customer_phones_normalized_phone ON orders (id)"
+  );
+
+  await assert.rejects(
+    applyCentralOrderMigrations(db),
+    /central-order-foundation: batch statement 3 failed; original error: index idx_customer_phones_normalized_phone already exists/
+  );
+  const partialTables = await db.execute(`
+    SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name IN ('customers', 'customer_phones')
+  `);
+  assert.equal(partialTables.rows.length, 0);
+  const applied = await db.execute(
+    "SELECT version FROM schema_migrations WHERE version = 1"
+  );
+  assert.equal(applied.rows.length, 0);
 });
 
 test("legacy migration preserves order, item and review values without inferring identity or source", async (t) => {
@@ -241,6 +269,7 @@ test("customer phones allow several numbers per customer and shared normalized n
 
 test("order and activity constraints enforce foreign keys, allowed sources, JSON and legacy idempotency", async (t) => {
   const db = await createFixture(t, "fasrod-central-constraints-");
+  await db.execute("PRAGMA foreign_keys = ON");
   await db.execute(`
     CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT)
   `);

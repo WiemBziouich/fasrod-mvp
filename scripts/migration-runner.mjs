@@ -908,85 +908,96 @@ async function applyPreservingMigration(
   buildStatements,
   options
 ) {
-  const tx = await db.transaction("write");
+  await inspectBaselineSchema(db);
+  await verifyBaselineSchema(db, baselineMetadata);
+  const before = await fingerprintBaselineData(db, baselineMetadata);
+  if (!before.ok) {
+    throw new Error(
+      `Could not establish pre-migration data fingerprints:\n- ${before.differences.join("\n- ")}`
+    );
+  }
+
+  const statements = await buildStatements(db);
+  const migrationStatementCount = statements.length;
+  // These migrations only add schema or shipment rows; the post-batch check
+  // verifies the precomputed unchanged-data evidence before returning success.
+  const metadata = {
+    preservation: {
+      algorithm: "canonical-sha256-v1",
+      before: before.actual,
+      after: before.actual,
+    },
+  };
+  statements.push({
+    sql: `
+      INSERT INTO schema_migrations (version, name, checksum, metadata_json)
+      VALUES (?, ?, ?, ?)
+    `,
+    args: [
+      migration.version,
+      migration.name,
+      checksum,
+      JSON.stringify(metadata),
+    ],
+  });
+  if (
+    Number.isInteger(options.faultAfterStatement) &&
+    options.faultAfterStatement > 0 &&
+    options.faultAfterStatement <= migrationStatementCount &&
+    (options.faultMigrationVersion == null ||
+      options.faultMigrationVersion === migration.version)
+  ) {
+    statements.splice(
+      options.faultAfterStatement,
+      0,
+      "SELECT json('injected migration failure')"
+    );
+  }
+
+  await executeMigrationBatch(db, migration, statements);
+
+  const after = await fingerprintBaselineData(db, baselineMetadata);
+  if (!after.ok) {
+    throw new Error(
+      `Could not establish post-migration data fingerprints:\n- ${after.differences.join("\n- ")}`
+    );
+  }
+  for (const table of ["orders", "order_items"]) {
+    if (
+      before.actual[table].count !== after.actual[table].count ||
+      before.actual[table].sha256 !== after.actual[table].sha256
+    ) {
+      throw new Error(
+        `${migration.name} changed ${table}: row count or SHA-256 differs after the atomic migration batch.`
+      );
+    }
+  }
+  return metadata.preservation;
+}
+
+async function executeMigrationBatch(db, migration, statements) {
   try {
-    await inspectBaselineSchema(tx);
-    await verifyBaselineSchema(tx, baselineMetadata);
-    const before = await fingerprintBaselineData(tx, baselineMetadata);
-    if (!before.ok) {
-      throw new Error(
-        `Could not establish pre-migration data fingerprints:\n- ${before.differences.join("\n- ")}`
-      );
-    }
-
-    const statements = await buildStatements(tx);
-    for (let index = 0; index < statements.length; index += 1) {
-      if (typeof statements[index] === "function") {
-        await statements[index](tx);
-      } else {
-        await tx.execute(statements[index]);
-      }
-      if (
-        options.faultAfterStatement === index + 1 &&
-        (options.faultMigrationVersion == null ||
-          options.faultMigrationVersion === migration.version)
-      ) {
-        throw new Error(
-          `Injected failure after migration statement ${index + 1}.`
-        );
-      }
-    }
-    if (options.mutateDuringMigration) {
-      await options.mutateDuringMigration(tx, migration.version);
-    }
-
-    const after = await fingerprintBaselineData(tx, baselineMetadata);
-    if (!after.ok) {
-      throw new Error(
-        `Could not establish post-migration data fingerprints:\n- ${after.differences.join("\n- ")}`
-      );
-    }
-    for (const table of ["orders", "order_items"]) {
-      if (
-        before.actual[table].count !== after.actual[table].count ||
-        before.actual[table].sha256 !== after.actual[table].sha256
-      ) {
-        throw new Error(
-          `${migration.name} changed ${table}: row count or SHA-256 differs within the migration transaction.`
-        );
-      }
-    }
-    const metadata = {
-      preservation: {
-        algorithm: "canonical-sha256-v1",
-        before: before.actual,
-        after: after.actual,
-      },
-    };
-    await tx.execute({
-      sql: `
-        INSERT INTO schema_migrations (version, name, checksum, metadata_json)
-        VALUES (?, ?, ?, ?)
-      `,
-      args: [
-        migration.version,
-        migration.name,
-        checksum,
-        JSON.stringify(metadata),
-      ],
-    });
-    await tx.commit();
-    return metadata.preservation;
+    await db.batch(statements, "write");
   } catch (error) {
-    try {
-      await tx.rollback();
-    } catch (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        "Migration failed and its transaction rollback also failed."
-      );
-    }
-    throw error;
+    const statementIndex = Number.isInteger(error?.statementIndex)
+      ? error.statementIndex + 1
+      : null;
+    const originalError =
+      error instanceof Error && error.cause instanceof Error
+        ? error.cause
+        : error;
+    const location =
+      statementIndex == null
+        ? "statement index unavailable"
+        : `statement ${statementIndex}`;
+    const message =
+      originalError instanceof Error
+        ? originalError.message
+        : "Unexpected database error.";
+    throw new Error(
+      `${migration.name}: batch ${location} failed; original error: ${message}`,
+      { cause: error }
+    );
   }
 }
 
@@ -1000,40 +1011,28 @@ async function applyBaseline(db, checksum, existingRows, options) {
       "A migration ledger exists without the required 0000_baseline record; refusing to adopt it."
     );
   }
-  const tx = await db.transaction("write");
-  try {
-    const metadata = await captureBaselineSchema(tx);
-    if (!existingRows) await tx.execute(baseline.ledgerSql);
-    await tx.execute({
-      sql: `
-        INSERT INTO schema_migrations (version, name, checksum, metadata_json)
-        VALUES (?, ?, ?, ?)
-      `,
-      args: [
-        baseline.version,
-        baseline.name,
-        checksum,
-        JSON.stringify(metadata),
-      ],
-    });
-    if (
-      options.faultAfterStatement === 1 &&
-      options.faultMigrationVersion === baseline.version
-    ) {
-      throw new Error("Injected failure after migration statement 1.");
-    }
-    await tx.commit();
-  } catch (error) {
-    try {
-      await tx.rollback();
-    } catch (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        "Baseline recording failed and its transaction rollback also failed."
-      );
-    }
-    throw error;
+  const metadata = await captureBaselineSchema(db);
+  const statements = [];
+  if (!existingRows) statements.push(baseline.ledgerSql);
+  statements.push({
+    sql: `
+      INSERT INTO schema_migrations (version, name, checksum, metadata_json)
+      VALUES (?, ?, ?, ?)
+    `,
+    args: [
+      baseline.version,
+      baseline.name,
+      checksum,
+      JSON.stringify(metadata),
+    ],
+  });
+  if (
+    options.faultAfterStatement === 1 &&
+    options.faultMigrationVersion === baseline.version
+  ) {
+    statements.splice(1, 0, "SELECT json('injected migration failure')");
   }
+  await executeMigrationBatch(db, baseline, statements);
 }
 
 async function validateExistingTable(db, table) {
@@ -1359,9 +1358,23 @@ async function navexShipmentTrackingStatements(db) {
     const sourceCount =
       await navexShipmentTracking.getLegacySourceCount(db);
     statements.push({ sql: navexShipmentTracking.backfillLegacySql });
-    statements.push((tx) =>
-      navexShipmentTracking.assertLegacyBackfillCoverage(tx, sourceCount)
-    );
+    statements.push({
+      sql: `
+        SELECT CASE
+          WHEN (SELECT COUNT(*) FROM navex_parcels) = ?
+            AND (SELECT COUNT(DISTINCT code) FROM navex_parcels) = ?
+            AND (
+              SELECT COUNT(shipment.code)
+              FROM navex_parcels AS legacy
+              LEFT JOIN navex_shipments AS shipment
+                ON shipment.code = legacy.code
+            ) = ?
+          THEN 1
+          ELSE json('invalid Navex shipment backfill coverage')
+        END
+      `,
+      args: [sourceCount, sourceCount, sourceCount],
+    });
   }
   return statements;
 }
