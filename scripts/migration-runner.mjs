@@ -480,6 +480,7 @@ export async function inspectBaselineSchema(db) {
         columns
       );
     } catch (error) {
+      if (db.closed === true) throw error;
       errors.push(error instanceof Error ? error.message : String(error));
     }
   }
@@ -839,10 +840,34 @@ async function getLedger(db) {
   return rows.rows;
 }
 
-async function migrationChecksum(migration) {
+function normalizeMigrationContents(contents) {
+  return contents.toString("utf8").replace(/\r\n/g, "\n");
+}
+
+function hashMigrationContents(contents) {
+  return createHash("sha256").update(contents, "utf8").digest("hex");
+}
+
+export function migrationChecksumFromContents(contents) {
+  return hashMigrationContents(normalizeMigrationContents(contents));
+}
+
+function legacyWindowsMigrationChecksumFromContents(contents) {
+  const normalized = normalizeMigrationContents(contents);
+  return hashMigrationContents(normalized.replace(/\n/g, "\r\n"));
+}
+
+async function migrationChecksumDetails(migration) {
   const path = resolve(SCRIPT_DIR, "migrations", `${migration.name}.mjs`);
   const contents = await readFile(path);
-  return createHash("sha256").update(contents).digest("hex");
+  return {
+    checksum: migrationChecksumFromContents(contents),
+    legacyWindowsChecksum: legacyWindowsMigrationChecksumFromContents(contents),
+  };
+}
+
+async function migrationChecksum(migration) {
+  return (await migrationChecksumDetails(migration)).checksum;
 }
 
 export async function getMigrationStatus(db) {
@@ -853,7 +878,8 @@ export async function getMigrationStatus(db) {
   );
   const migrations = [];
   for (const migration of MIGRATIONS) {
-    const checksum = await migrationChecksum(migration);
+    const { checksum, legacyWindowsChecksum } =
+      await migrationChecksumDetails(migration);
     const row = byVersion.get(migration.version);
     const recordedChecksum = row ? String(row.checksum) : null;
     migrations.push({
@@ -865,6 +891,7 @@ export async function getMigrationStatus(db) {
       nameMatches: row ? String(row.name) === migration.name : null,
       checksumMatches: row
         ? recordedChecksum === checksum ||
+          recordedChecksum === legacyWindowsChecksum ||
           (migration.version === BASELINE_VERSION &&
             COMPATIBLE_BASELINE_CHECKSUMS.has(recordedChecksum))
         : null,
@@ -1578,6 +1605,7 @@ export async function checkDatabaseReadOnly(db) {
     try {
       await inspectBaselineSchema(tx);
     } catch (error) {
+      if (tx.closed === true) throw error;
       if (!(error instanceof Error)) throw error;
       const details = error.message.split("\n").slice(1);
       errors.push(

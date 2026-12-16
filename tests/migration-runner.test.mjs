@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -16,6 +17,7 @@ import {
   getMigrationStatus,
   inspectMigrationAuthToken,
   migrationChecksum,
+  migrationChecksumFromContents,
   migrationPlan,
   redactMigrationSecrets,
   resolveMigrationTarget,
@@ -43,7 +45,7 @@ const registeredMigrations = new Map([
   ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
 ]);
 const EXPECTED_BASELINE_CHECKSUM =
-  "e6ffbee7ec0b01b3e7341cba3fea59f46a5d191e22be0aa5d723b1e08950e134";
+  "3565010fcb686529e1ce3bdcceb099fe406344115e7186ada1b933dcb7182475";
 const PREVIOUS_BASELINE_CHECKSUM =
   "331cb3083e08913bbec574cb30a31a8d13c1e68861c6866f5eba3774a9ae4891";
 
@@ -433,6 +435,38 @@ function createReadOnlyClientSpy(db) {
   };
 }
 
+function createTransactionClosingClient(db, shouldClose, failure) {
+  const statements = [];
+  return {
+    statements,
+    client: {
+      transaction: async (mode) => {
+        const transaction = await db.transaction(mode);
+        let closedByFailure = false;
+        return {
+          get closed() {
+            return closedByFailure || transaction.closed;
+          },
+          execute: async (statement) => {
+            const sql = typeof statement === "string" ? statement : statement.sql;
+            statements.push(String(sql).trim());
+            if (shouldClose(String(sql).trim())) {
+              closedByFailure = true;
+              throw failure;
+            }
+            if (closedByFailure) {
+              throw new Error("Unexpected query after transaction closure.");
+            }
+            return transaction.execute(statement);
+          },
+          commit: () => transaction.commit(),
+          rollback: () => transaction.rollback(),
+        };
+      },
+    },
+  };
+}
+
 async function recordBaseline(db, metadata, checksum = null) {
   await db.execute(ledgerSql);
   await db.execute({
@@ -448,6 +482,15 @@ async function recordBaseline(db, metadata, checksum = null) {
     ],
   });
 }
+
+test("migration checksums are stable across LF and CRLF", () => {
+  const lf = Buffer.from("first line\nsecond line\n");
+  const crlf = Buffer.from("first line\r\nsecond line\r\n");
+  assert.equal(
+    migrationChecksumFromContents(lf),
+    migrationChecksumFromContents(crlf)
+  );
+});
 
 test("baseline is recorded without changing the existing schema or rows", async (t) => {
   const db = await createSyntheticDatabase(t);
@@ -540,6 +583,25 @@ test("baseline is recorded without changing the existing schema or rows", async 
   );
 });
 
+test("legacy CRLF baseline checksums remain valid", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const metadata = await captureBaseline(db);
+  const source = await readFile(
+    new URL("../scripts/migrations/0000_baseline.mjs", import.meta.url)
+  );
+  const normalizedSource = source.toString("utf8").replace(/\r\n/g, "\n");
+  const legacyWindowsChecksum = createHash("sha256")
+    .update(normalizedSource.replace(/\n/g, "\r\n"), "utf8")
+    .digest("hex");
+
+  await recordBaseline(db, metadata, legacyWindowsChecksum);
+  const status = await getMigrationStatus(db);
+  const baselineStatus = status.find((item) => item.version === 0);
+
+  assert.equal(baselineStatus?.checksum, EXPECTED_BASELINE_CHECKSUM);
+  assert.equal(baselineStatus?.checksumMatches, true);
+});
+
 test("baseline rejects missing required objects and incompatible known columns", async (t) => {
   const missing = await createSyntheticDatabase(t, { omitTable: "products" });
   await assert.rejects(applyPendingMigrations(missing), /products: missing required table/);
@@ -630,6 +692,42 @@ test("read-only check reports schema discrepancies and still returns safe counts
   assert.equal(result.ok, false);
   assert.ok(result.errors.some((error) => error.includes("orders.name")));
   assert.deepEqual(result.counts, { orders: "1", order_items: "1" });
+});
+
+test("read-only check preserves inspection errors when the transaction closes", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const originalError = new Error("Synthetic transaction begin failure.");
+  const spy = createTransactionClosingClient(
+    db,
+    (sql) => sql.includes("FROM sqlite_master"),
+    originalError
+  );
+
+  await assert.rejects(
+    checkDatabaseReadOnly(spy.client),
+    (error) => error === originalError
+  );
+  assert.equal(spy.statements.length, 1);
+});
+
+test("unique-constraint inspection does not continue after its transaction closes", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const originalError = new Error("Synthetic unique-index inspection failure.");
+  const spy = createTransactionClosingClient(
+    db,
+    (sql) => /^PRAGMA index_xinfo\(/i.test(sql),
+    originalError
+  );
+
+  await assert.rejects(
+    checkDatabaseReadOnly(spy.client),
+    (error) => error === originalError
+  );
+  const failureIndex = spy.statements.findIndex(
+    (sql) => /^PRAGMA index_xinfo\(/i.test(sql)
+  );
+  assert.notEqual(failureIndex, -1);
+  assert.equal(spy.statements.length, failureIndex + 1);
 });
 
 test("status, plan, verify and check use only read-only SQL operations", async (t) => {
