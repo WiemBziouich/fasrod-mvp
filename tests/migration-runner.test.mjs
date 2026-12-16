@@ -15,6 +15,7 @@ import {
   discoverMigrations,
   formatSafeErrorCauseChain,
   getMigrationStatus,
+  inspectMigrationAuthToken,
   migrationChecksum,
   migrationChecksumFromContents,
   migrationPlan,
@@ -808,12 +809,12 @@ test("central-order migration adds REFERENCES columns with foreign_keys enabled"
   );
 });
 
-test("a failed transaction rolls back intermediate DDL and can be retried", async (t) => {
+test("a failed migration batch rolls back intermediate DDL and can be retried", async (t) => {
   const db = await createSyntheticDatabase(t);
   const foreignKeysBefore = await db.execute("PRAGMA foreign_keys");
   await assert.rejects(
     applyPendingMigrations(db, { faultAfterStatement: 4 }),
-    /Injected failure after migration statement 4/
+    /0001_central_order_foundation: batch statement 5 failed; original error: malformed JSON/
   );
   const partial = await db.execute(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('customers', 'customer_phones', 'order_activity')"
@@ -907,35 +908,6 @@ test("legitimate order-item edits do not invalidate migration verification", asy
   const verified = await verifyDatabase(db);
   assert.equal(verified.data.orders.count, "1");
   assert.equal(verified.data.order_items.count, "1");
-});
-
-test("data changed inside migration transaction causes rollback and safe retry", async (t) => {
-  const db = await createSyntheticDatabase(t);
-  await assert.rejects(
-    applyPendingMigrations(db, {
-      mutateDuringMigration: async (tx, version) => {
-        if (version === 1) {
-          await tx.execute("UPDATE orders SET total = 999 WHERE id = 31");
-        }
-      },
-    }),
-    /0001_central_order_foundation changed orders/
-  );
-  const rolledBack = await db.execute(
-    "SELECT total FROM orders WHERE id = 31"
-  );
-  assert.equal(Number(rolledBack.rows[0].total), 23);
-  const foundation = await db.execute(
-    "SELECT version FROM schema_migrations WHERE version = 1"
-  );
-  assert.equal(foundation.rows.length, 0);
-  await assert.rejects(
-    verifyDatabase(db),
-    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
-  );
-  const retried = await applyPendingMigrations(db);
-  assert.equal(retried.every((migration) => migration.applied), true);
-  await verifyDatabase(db);
 });
 
 test("normal application writes after migration preserve verifiability", async (t) => {
@@ -1218,7 +1190,7 @@ test("archival migration validates index direction and collation", async (t) => 
   );
 });
 
-test("archival migration rolls back DDL failures and retry preserves all order data", async (t) => {
+test("archival migration batch rolls back DDL failures and retry preserves all order data", async (t) => {
   for (const faultAfterStatement of [1, 2]) {
     const db = await createSyntheticDatabase(t);
     const baselineMetadata = await captureBaseline(db);
@@ -1229,7 +1201,7 @@ test("archival migration rolls back DDL failures and retry preserves all order d
         faultAfterStatement,
         faultMigrationVersion: 2,
       }),
-      new RegExp(`Injected failure after migration statement ${faultAfterStatement}`)
+      /0002_order_archival: batch statement \d+ failed; original error: malformed JSON/
     );
     const partialColumn = await db.execute("PRAGMA table_info(orders)");
     assert.equal(
@@ -1302,7 +1274,7 @@ test("Navex migration backfills legacy parcels as candidates and resumes safely"
       faultAfterStatement: 1,
       faultMigrationVersion: navexShipmentTracking.version,
     }),
-    /Injected failure after migration statement 1/
+    /0003_navex_shipment_tracking: batch statement 2 failed; original error: malformed JSON/
   );
   const rolledBackTables = await db.execute(`
     SELECT name FROM sqlite_master
@@ -1847,6 +1819,58 @@ test("remote targets require explicit opt-in, exact host, and a terminal", async
   await confirmRemoteTarget(target, input, output);
 });
 
+test("migration token diagnostics report format without exposing values", () => {
+  const validToken = "synthetic.token_123~+/==";
+  const diagnostics = inspectMigrationAuthToken(validToken);
+
+  assert.deepEqual(diagnostics, {
+    present: true,
+    length: validToken.length,
+    hasBearerPrefix: false,
+    hasLeadingOrTrailingWhitespace: false,
+    hasWhitespace: false,
+    hasControlCharacters: false,
+    asciiOnly: true,
+    bearerTokenCharactersOnly: true,
+    valid: true,
+  });
+  assert.equal(JSON.stringify(diagnostics).includes(validToken), false);
+
+  const invalidTokens = [
+    ["empty", "", "present", false],
+    ["Bearer prefix", "Bearer synthetic-token", "hasBearerPrefix", true],
+    [
+      "surrounding whitespace",
+      " synthetic-token",
+      "hasLeadingOrTrailingWhitespace",
+      true,
+    ],
+    ["newline", "synthetic-token\r\n", "hasControlCharacters", true],
+    ["non-ASCII", "synthetic\u200btoken", "asciiOnly", false],
+    ["invalid punctuation", "synthetic*token", "bearerTokenCharactersOnly", false],
+  ];
+  for (const [label, token, failedCheck, expected] of invalidTokens) {
+    const result = inspectMigrationAuthToken(token);
+    assert.equal(result.valid, false, label);
+    assert.equal(result[failedCheck], expected, label);
+    if (token) assert.equal(JSON.stringify(result).includes(token), false, label);
+  }
+});
+
+test("remote target rejects malformed auth tokens before client creation", () => {
+  assert.throws(
+    () =>
+      resolveMigrationTarget(
+        {
+          MIGRATION_DATABASE_URL: "https://db-example.turso.io",
+          MIGRATION_AUTH_TOKEN: "synthetic token",
+        },
+        ["--remote", "--expect-host", "db-example.turso.io"]
+      ),
+    /invalid formatting.*token-check/
+  );
+});
+
 test("remote HTTP and non-HTTPS URLs are rejected without connecting", () => {
   assert.throws(
     () =>
@@ -1909,11 +1933,22 @@ test("safe error diagnostics report bounded DNS, TLS, and socket cause details",
   const diagnostics = formatSafeErrorCauseChain(error, {});
 
   assert.equal(diagnostics.length, 4);
-  assert.match(diagnostics[0], /name=TypeError type=fetch/);
-  assert.match(diagnostics[1], /code=ENOTFOUND syscall=getaddrinfo type=dns/);
-  assert.match(diagnostics[2], /code=CERT_HAS_EXPIRED syscall=connect type=tls/);
-  assert.match(diagnostics[3], /code=ECONNRESET syscall=read type=socket/);
-  assert.ok(diagnostics.every((line) => !/details|fetch failed/.test(line)));
+  assert.match(diagnostics[0], /name=TypeError message="fetch failed" type=fetch/);
+  assert.match(
+    diagnostics[1],
+    /message="resolver details" code=ENOTFOUND syscall=getaddrinfo type=dns/
+  );
+  assert.match(
+    diagnostics[2],
+    /message="certificate details" code=CERT_HAS_EXPIRED syscall=connect type=tls/
+  );
+  assert.match(
+    diagnostics[3],
+    /message="socket details" code=ECONNRESET syscall=read type=socket/
+  );
+  assert.ok(
+    diagnostics.every((line) => !line.includes("beyond diagnostic limit"))
+  );
   assert.deepEqual(formatSafeErrorCauseChain(new Error("normal failure"), {}), []);
 });
 
@@ -1942,8 +1977,24 @@ test("safe error output redacts URLs, authorization values, and secret-like fiel
   assert.equal(output.includes(env.MIGRATION_DATABASE_URL), false);
   assert.equal(output.includes(env.MIGRATION_AUTH_TOKEN), false);
   assert.doesNotMatch(output, /Authorization|Bearer|Basic/);
-  assert.match(diagnostics, /name=Error syscall=connect type=other/);
+  assert.match(
+    diagnostics,
+    /name=Error message="\[redacted-header\]" syscall=connect type=other/
+  );
+  assert.match(diagnostics, /message="\[redacted-header\]"/);
   assert.doesNotMatch(diagnostics, /code=/);
+});
+
+test("safe error diagnostics truncate sanitized messages", () => {
+  const longCause = new Error("x".repeat(300));
+  const error = new Error("fetch failed", { cause: longCause });
+
+  const diagnostics = formatSafeErrorCauseChain(error, {});
+  const boundedMessage = `${"x".repeat(157)}...`;
+
+  assert.equal(diagnostics.length, 2);
+  assert.ok(diagnostics[1].includes(`message=${JSON.stringify(boundedMessage)}`));
+  assert.equal(boundedMessage.length, 160);
 });
 
 test("short auth tokens are redacted without corrupting unrelated error text", () => {

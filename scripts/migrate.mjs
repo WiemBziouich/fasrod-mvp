@@ -5,6 +5,7 @@ import {
   confirmRemoteTarget,
   formatSafeErrorCauseChain,
   getMigrationStatus,
+  inspectMigrationAuthToken,
   migrationPlan,
   resolveMigrationTarget,
   safeMigrationErrorMessage,
@@ -12,7 +13,14 @@ import {
 } from "./migration-runner.mjs";
 
 const [command, ...args] = process.argv.slice(2);
-const commands = new Set(["status", "plan", "apply", "verify", "check"]);
+const commands = new Set([
+  "status",
+  "plan",
+  "apply",
+  "verify",
+  "check",
+  "token-check",
+]);
 
 function formatStatus(migrations) {
   for (const migration of migrations) {
@@ -49,8 +57,29 @@ function singleLine(value) {
 async function main() {
   if (!commands.has(command)) {
     throw new Error(
-      "Usage: node scripts/migrate.mjs <status|plan|apply|verify|check> [--remote --expect-host <hostname>]"
+      "Usage: node scripts/migrate.mjs <status|plan|apply|verify|check|token-check> [--remote --expect-host <hostname>]"
     );
+  }
+  if (command === "token-check") {
+    if (args.length) {
+      throw new Error("token-check does not accept additional arguments.");
+    }
+    const diagnostics = inspectMigrationAuthToken(
+      process.env.MIGRATION_AUTH_TOKEN
+    );
+    console.info("Token format check (secret value never shown):");
+    console.info(
+      `charactersReceived=${diagnostics.length} containsWhitespace=${diagnostics.hasWhitespace} containsControlCharacters=${diagnostics.hasControlCharacters} ASCIIOnly=${diagnostics.asciiOnly} allowedTokenCharactersOnly=${diagnostics.bearerTokenCharactersOnly} includesBearerPrefix=${diagnostics.hasBearerPrefix} valid=${diagnostics.valid}`
+    );
+    if (!diagnostics.valid) {
+      console.error(
+        diagnostics.length === 1 && diagnostics.hasControlCharacters
+          ? "Only one control character reached the checker, not a token. No database connection was attempted."
+          : "The input is not a valid token format. No database connection was attempted."
+      );
+      process.exitCode = 1;
+    }
+    return;
   }
   const target = resolveMigrationTarget(process.env, args);
   await confirmRemoteTarget(target);

@@ -205,12 +205,18 @@ doit être créée. Aucune migration distante n'est autorisée. Le runner n'est 
 production. Le comportement transactionnel du DDL avec Turso/libSQL n'a pas été vérifié; les
 tests SQLite synthétiques ne le prouvent pas.
 
+Le seul contrôle distant préparé est `scripts/check-turso-readonly.ps1`, à lancer depuis un terminal
+PowerShell interactif après autorisation explicite. Copiez un nouveau jeton dans le presse-papiers,
+puis appuyez sur Entrée au prompt (ne collez pas le jeton dans le prompt). Le script lit le jeton,
+retire les caractères d'espacement du texte copié, remplace le contenu du presse-papiers par un espace,
+vérifie le format sans révéler la valeur, puis lance uniquement `migrate.mjs check` avec confirmation
+de l'hôte. Il efface ensuite les variables de son processus. Il n'exécute aucune migration.
+
 Le runner ne charge aucun fichier d'environnement et lit uniquement `MIGRATION_DATABASE_URL`
 et `MIGRATION_AUTH_TOKEN`; il n'utilise pas `TURSO_DATABASE_URL`. Une cible locale `file:` reste
-disponible uniquement pour les validations locales autorisées. Le lanceur contient des garde-fous
-pour ses cibles distantes, mais ils ne constituent pas une autorisation : n'utilisez aucune cible
-distante et n'exécutez aucune migration Turso. HTTPS, `--remote`, `--expect-host <hôte>` et la
-confirmation interactive ne remplacent ni l'autorisation ni la validation de compatibilité.
+disponible uniquement pour les validations locales autorisées. N'utilisez aucune autre cible distante
+et n'exécutez aucune migration Turso. HTTPS, `--remote`, `--expect-host <hôte>` et la confirmation
+interactive ne remplacent ni l'autorisation ni la validation de compatibilité.
 
 ## Langues
 `components/I18n.tsx` : FR (avec touches tounsi) et AR (écriture arabe, RTL). Faire relire les textes par la cible.
