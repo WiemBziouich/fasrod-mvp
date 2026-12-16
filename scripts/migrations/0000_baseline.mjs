@@ -158,6 +158,11 @@ export const expectedTables = {
 };
 
 export const expectedChecks = {
+  order_items: [
+    { expression: "qty >= 1" },
+    { expression: "unit_price >= 0" },
+    { expression: "line_total >= 0" },
+  ],
   orders: [
     {
       expression: "duplicate_status IN ('normal','pending_review','confirmed_new','confirmed_duplicate')",

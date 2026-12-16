@@ -34,6 +34,8 @@ SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'ind
 
 Attendu : les définitions correspondent au schéma existant examiné. Arrêtez si un objet des étapes suivantes existe déjà avec une définition inattendue.
 
+Le baseline exige également sur `order_items` exactement ces contraintes : `CHECK (qty >= 1)`, `CHECK (unit_price >= 0)` et `CHECK (line_total >= 0)`. Les migrations présentes ne reconstruisent pas `order_items`.
+
 **P0-03 — État actuel des clés étrangères**
 
 ```sql
