@@ -347,6 +347,26 @@ textarea {
   background: #eeece5;
 }
 
+.promo-badge {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 2;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: #E53935;
+  color: #FFFFFF;
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1;
+}
+
+.product-main-image .promo-badge {
+  top: 16px;
+  left: 16px;
+}
+
 .card-image img {
   object-fit: cover;
 
