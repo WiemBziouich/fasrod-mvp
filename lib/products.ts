@@ -12,6 +12,7 @@ type ProductRow = {
   colors: string;
   sizes: string;
   active: number;
+  is_promo?: number | boolean | null;
 };
 
 const mapProduct = (row: ProductRow): Product => ({
@@ -24,11 +25,20 @@ const mapProduct = (row: ProductRow): Product => ({
   colors: typeof row.colors === "string" ? JSON.parse(row.colors) : (row.colors || []),
   sizes: typeof row.sizes === "string" ? JSON.parse(row.sizes) : (row.sizes || []),
   active: Boolean(row.active),
+  isPromo: Boolean(row.is_promo),
 });
 
 export function isProductSortOrderMissing(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /no such column:\s*(?:products\.)?sort_order/i.test(message);
+}
+
+export function isProductPromoMissing(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    /no such column:\s*(?:products\.)?is_promo/i.test(message) ||
+    /table\s+products\s+has no column named\s+is_promo/i.test(message)
+  );
 }
 
 export const getProducts = async (activeOnly = false): Promise<Product[]> => {

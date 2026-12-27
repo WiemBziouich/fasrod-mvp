@@ -140,6 +140,9 @@ export default function ProductView({
         {/* GALERIE */}
         <div className="product-gallery">
           <div className="product-main-image">
+            {currentProduct.isPromo && (
+              <span className="promo-badge">PROMO</span>
+            )}
             {galleryImages.length > 0 && (
               <Image
                 className="main"
@@ -393,6 +396,9 @@ export default function ProductView({
                 className="card"
               >
                 <div className="card-image">
+                  {product.isPromo && (
+                    <span className="promo-badge">PROMO</span>
+                  )}
                   {product.images?.[0] && (
                     <Image
                       src={product.images[0]}

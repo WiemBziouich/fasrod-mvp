@@ -7,6 +7,9 @@ import { resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { createClient } from "@libsql/client";
 import {
+  createSyntheticDatabase,
+} from "./helpers/synthetic-baseline.mjs";
+import {
   applyPendingMigrations,
   captureBaseline,
   checkDatabaseReadOnly,
@@ -23,12 +26,18 @@ import {
   resolveMigrationTarget,
   safeMigrationErrorMessage,
   verifyDatabase,
+  verifyNavexManifestSync,
   verifyNavexShipmentTracking,
   verifyOrderArchival,
+  verifyProductPromotions,
+  verifyProductSortOrder,
 } from "../scripts/migration-runner.mjs";
 import * as foundation from "../scripts/migrations/0001_central_order_foundation.mjs";
 import * as archival from "../scripts/migrations/0002_order_archival.mjs";
 import * as navexShipmentTracking from "../scripts/migrations/0003_navex_shipment_tracking.mjs";
+import * as navexManifestSync from "../scripts/migrations/0004_navex_manifest_sync.mjs";
+import * as productSortOrder from "../scripts/migrations/0005_product_sort_order.mjs";
+import * as productPromotions from "../scripts/migrations/0006_product_promotions.mjs";
 import {
   getLegacySourceCount,
 } from "../scripts/migrations/0003_navex_shipment_tracking.mjs";
@@ -43,6 +52,9 @@ const registeredMigrations = new Map([
   ["0001_central_order_foundation.mjs", foundation],
   ["0002_order_archival.mjs", archival],
   ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
+  ["0004_navex_manifest_sync.mjs", navexManifestSync],
+  ["0005_product_sort_order.mjs", productSortOrder],
+  ["0006_product_promotions.mjs", productPromotions],
 ]);
 const EXPECTED_BASELINE_CHECKSUM =
   "3565010fcb686529e1ce3bdcceb099fe406344115e7186ada1b933dcb7182475";
@@ -58,224 +70,55 @@ async function createMigrationDirectory(t, filenames) {
   return directory;
 }
 
-async function createSyntheticDatabase(t, {
-  omitTable = null,
-  incompatible = false,
-  includeOptional = true,
-  includeReviewColumns = true,
-  includeSortOrder = true,
-  includeUnknownOrderParcels = false,
-  duplicateStatusCheck = "absent",
-  historyCheck = true,
-  flaggedPhoneUnique = true,
-  unexpectedRequiredColumn = false,
-  orderItemsForeignKey = false,
-  orderItemsChecks = "valid",
+async function createLegacyAdoptionDatabase(t, {
+  keepExportBatchSchema = false,
+  keepRateLimits = false,
+  unknownTable = false,
+  partialSchema = false,
 } = {}) {
-  const db = createClient({ url: "file::memory:", intMode: "bigint" });
-  const statusCheck = duplicateStatusCheck === "valid"
-    ? " CHECK (duplicate_status IN ('normal', 'pending_review', 'confirmed_new', 'confirmed_duplicate'))"
-    : duplicateStatusCheck === "invalid"
-      ? " CHECK (duplicate_status IN ('normal'))"
-      : "";
-  const optionalReviewColumns = [
-    ...(includeReviewColumns
-      ? ["review_reason TEXT NOT NULL DEFAULT ''", "review_decision TEXT NOT NULL DEFAULT ''"]
-      : []),
-    ...(unexpectedRequiredColumn ? ["external_required TEXT NOT NULL"] : []),
-  ].join(", ");
-  const optionalSortOrder = includeSortOrder
-    ? ", sort_order INTEGER NOT NULL DEFAULT 0"
-    : "";
-  const optionalReviewAction = includeReviewColumns
-    ? ", review_action TEXT NOT NULL DEFAULT ''"
-    : "";
-  const orderItemChecks = {
-    valid: {
-      qty: " CHECK (qty >= 1)",
-      unitPrice: " CHECK (unit_price >= 0)",
-      lineTotal: " CHECK (line_total >= 0)",
-      extra: "",
-    },
-    missing: {
-      qty: " CHECK (qty >= 1)",
-      unitPrice: "",
-      lineTotal: " CHECK (line_total >= 0)",
-      extra: "",
-    },
-    extra: {
-      qty: " CHECK (qty >= 1)",
-      unitPrice: " CHECK (unit_price >= 0)",
-      lineTotal: " CHECK (line_total >= 0)",
-      extra: ", CHECK (qty < 1000)",
-    },
-  }[orderItemsChecks];
-  const historyStatusCheck = historyCheck
-    ? "CHECK (new_status IN ('normal', 'pending_review', 'confirmed_new', 'confirmed_duplicate'))"
-    : "";
-  const statements = {
-    orders: `
-      CREATE TABLE orders (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        name ${incompatible ? "INTEGER" : "TEXT"} NOT NULL,
-        address TEXT NOT NULL, city TEXT NOT NULL, governorate TEXT NOT NULL,
-        phone TEXT NOT NULL, phone2 TEXT NOT NULL, product_id TEXT NOT NULL,
-        designation TEXT NOT NULL, qty INTEGER NOT NULL, item_price REAL NOT NULL,
-        delivery_fee REAL NOT NULL, total REAL NOT NULL, exported_at TEXT,
-        duplicate_status TEXT NOT NULL DEFAULT 'normal'${statusCheck},
-        duplicate_of INTEGER, export_batch_id INTEGER, import_confirmed_at TEXT${optionalReviewColumns
-          ? `, ${optionalReviewColumns}`
-          : ""}
-      )
-    `,
-    order_items: `
-      CREATE TABLE order_items (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_id INTEGER NOT NULL${orderItemsForeignKey ? " REFERENCES orders(id)" : ""},
-        product_id TEXT NOT NULL, product_name TEXT NOT NULL, color TEXT NOT NULL,
-        size TEXT NOT NULL, qty INTEGER NOT NULL${orderItemChecks.qty},
-        unit_price REAL NOT NULL${orderItemChecks.unitPrice},
-        line_total REAL NOT NULL${orderItemChecks.lineTotal}${orderItemChecks.extra}
-      )
-    `,
-    products: `
-      CREATE TABLE products (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
-        price REAL NOT NULL, desc_fr TEXT NOT NULL, desc_ar TEXT NOT NULL,
-        images TEXT NOT NULL, colors TEXT NOT NULL, sizes TEXT NOT NULL,
-        active INTEGER NOT NULL${optionalSortOrder}
-      )
-    `,
-    order_review_history: `
-      CREATE TABLE order_review_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
-        previous_status TEXT NOT NULL,
-        new_status TEXT NOT NULL${historyStatusCheck ? ` ${historyStatusCheck}` : ""},
-        previous_duplicate_of INTEGER REFERENCES orders(id) ON DELETE RESTRICT,
-        duplicate_of INTEGER REFERENCES orders(id) ON DELETE RESTRICT,
-        reviewed_by TEXT NOT NULL DEFAULT 'unknown',
-        reviewed_at TEXT NOT NULL DEFAULT (datetime('now'))${optionalReviewAction}
-      )
-    `,
-    order_edit_log: `
-      CREATE TABLE order_edit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
-        edited_at TEXT NOT NULL DEFAULT (datetime('now')),
-        before_json TEXT NOT NULL, after_json TEXT NOT NULL
-      )
-    `,
-    export_batches: `
-      CREATE TABLE export_batches (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        order_count INTEGER NOT NULL, confirmed_at TEXT
-      )
-    `,
-    rate_limits: `
-      CREATE TABLE rate_limits (
-        key TEXT PRIMARY KEY, window_start INTEGER NOT NULL, count INTEGER NOT NULL
-      )
-    `,
-    flagged_phones: `
-      CREATE TABLE flagged_phones (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        phone TEXT NOT NULL${flaggedPhoneUnique ? " UNIQUE" : ""},
-        reason TEXT NOT NULL CHECK (reason IN ('retour', 'refus', 'injoignable', 'autre')),
-        note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 200),
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        active INTEGER NOT NULL DEFAULT 1
-      )
-    `,
-    navex_parcels: `
-      CREATE TABLE navex_parcels (
-        code TEXT PRIMARY KEY, phone TEXT NOT NULL,
-        phone2 TEXT NOT NULL DEFAULT '',
-        state TEXT NOT NULL CHECK (state IN ('pending', 'depot', 'in_transit', 'delivered', 'returned', 'to_verify', 'exchange', 'unserious', 'other')),
-        state_raw TEXT NOT NULL DEFAULT '', motif TEXT NOT NULL DEFAULT '',
-        price INTEGER, parcel_date TEXT, order_id INTEGER,
-        first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
-        state_changed_at TEXT NOT NULL DEFAULT (datetime('now')),
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-      )
-    `,
-    navex_sync_state: `
-      CREATE TABLE navex_sync_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        last_sync_at TEXT, last_status TEXT, last_count INTEGER,
-        last_error TEXT CHECK (last_error IS NULL OR length(last_error) <= 255)
-      )
-    `,
-  };
-  for (const [table, sql] of Object.entries(statements)) {
-    if (table === omitTable) continue;
-    if (!includeOptional && !expectedTables[table]?.required) continue;
-    await db.execute(sql);
+  const db = await createSyntheticDatabase(t, { includeOptional: false });
+  await db.execute(`
+    INSERT INTO products (
+      id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+    ) VALUES (
+      'prod-1', 'Synthetic product', 'pantalon', 150, '', '', '[]', '[]', '[]', 1
+    )
+  `);
+  await db.execute(`
+    INSERT INTO order_review_history (
+      id, order_id, previous_status, new_status, previous_duplicate_of,
+      duplicate_of, reviewed_by, reviewed_at, review_action
+    ) VALUES (
+      51, 31, 'pending_review', 'confirmed_new', NULL, NULL,
+      'operator', '2026-01-03 04:05:06', 'confirmed_new'
+    )
+  `);
+  if (!keepExportBatchSchema) {
+    await db.execute("DROP INDEX idx_orders_export_batch");
+    await db.execute("ALTER TABLE orders DROP COLUMN export_batch_id");
+    await db.execute("ALTER TABLE orders DROP COLUMN import_confirmed_at");
   }
-  if (includeUnknownOrderParcels) {
-    await db.execute(`
-      CREATE TABLE order_parcels (
-        parcel_key TEXT PRIMARY KEY,
-        payload BLOB NOT NULL
-      )
-    `);
-    await db.execute(
-      "INSERT INTO order_parcels (parcel_key, payload) VALUES ('synthetic', x'01')"
-    );
+  await db.execute(
+    "ALTER TABLE order_review_history DROP COLUMN reviewed_by"
+  );
+  if (!keepExportBatchSchema) {
+    await db.execute("DROP TABLE export_batches");
   }
-  const orderInsertColumns = unexpectedRequiredColumn
-    ? ", external_required"
-    : "";
-  const orderInsertValues = unexpectedRequiredColumn ? ", ?" : "";
-  for (const [sql, args] of [
-    [
-      `INSERT INTO orders (
-        id, created_at, name, address, city, governorate, phone, phone2,
-        product_id, designation, qty, item_price, delivery_fee, total, exported_at${orderInsertColumns}
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${orderInsertValues})`,
-      [
-        31, "2026-01-02 03:04:05", "Synthetic", "Address", "City", "State",
-        "11112222", "33334444", "prod-1", "Item", 1, 15, 8, 23, null,
-        ...(unexpectedRequiredColumn ? ["synthetic"] : []),
-      ],
-    ],
-    [
-      `INSERT INTO order_items (
-        id, order_id, product_id, product_name, color, size, qty, unit_price, line_total
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [41, 31, "prod-1", "Synthetic product", "Blue", "M", 1, 15, 15],
-    ],
-  ]) {
-    if (!omitTable || !["orders", "order_items"].some((name) => sql.includes(name))) {
-      await db.execute({ sql, args });
-    }
+  await db.execute("DROP TABLE order_edit_log");
+  if (!keepRateLimits) await db.execute("DROP TABLE rate_limits");
+  if (partialSchema) await db.execute("DROP TABLE products");
+  if (unknownTable) {
+    await db.execute("CREATE TABLE unrecognized_legacy_data (id INTEGER PRIMARY KEY)");
   }
-  for (const [name, table, columns] of [
-    ["idx_orders_duplicate_status_created_at", "orders", "duplicate_status, created_at"],
-    ["idx_orders_duplicate_of", "orders", "duplicate_of"],
-    ["idx_orders_export_batch", "orders", "export_batch_id"],
-  ]) {
-    await db.execute(`CREATE INDEX ${name} ON ${table} (${columns})`);
-  }
-  if (includeOptional) {
-    await db.execute(
-      "CREATE INDEX idx_flagged_phones_active_phone ON flagged_phones (active, phone)"
-    );
-    await db.execute("CREATE INDEX idx_navex_parcels_phone ON navex_parcels (phone)");
-    await db.execute("CREATE INDEX idx_navex_parcels_phone2 ON navex_parcels (phone2)");
-    await db.execute("CREATE INDEX idx_navex_parcels_state ON navex_parcels (state)");
-  }
-  t.after(async () => {
-    await db.close();
-  });
   return db;
 }
 
 test("migration discovery validates and deterministically sorts registered files", async (t) => {
   const directory = await createMigrationDirectory(t, [
     "0003_navex_shipment_tracking.mjs",
+    "0004_navex_manifest_sync.mjs",
+    "0005_product_sort_order.mjs",
+    "0006_product_promotions.mjs",
     "0002_order_archival.mjs",
     "0000_baseline.mjs",
     "0001_central_order_foundation.mjs",
@@ -288,6 +131,9 @@ test("migration discovery validates and deterministically sorts registered files
       [1, "0001_central_order_foundation"],
       [2, "0002_order_archival"],
       [3, "0003_navex_shipment_tracking"],
+      [4, "0004_navex_manifest_sync"],
+      [5, "0005_product_sort_order"],
+      [6, "0006_product_promotions"],
     ]
   );
   assert.deepEqual(
@@ -302,11 +148,11 @@ test("migration discovery refuses files not registered by the runner", async (t)
     "0001_central_order_foundation.mjs",
     "0002_order_archival.mjs",
     "0003_navex_shipment_tracking.mjs",
-    "0004_unregistered.mjs",
+    "0005_unregistered.mjs",
   ]);
   assert.throws(
     () => discoverMigrations(directory, registeredMigrations),
-    /Unregistered migration file: 0004_unregistered\.mjs/
+    /Unregistered migration file: 0005_unregistered\.mjs/
   );
 });
 
@@ -344,6 +190,9 @@ test("migration discovery rejects version/name metadata mismatches and missing r
     "0001_central_order_foundation.mjs",
     "0002_order_archival.mjs",
     "0003_navex_shipment_tracking.mjs",
+    "0004_navex_manifest_sync.mjs",
+    "0005_product_sort_order.mjs",
+    "0006_product_promotions.mjs",
   ]);
   const wrongVersion = new Map(registeredMigrations);
   wrongVersion.set("0001_central_order_foundation.mjs", {
@@ -391,7 +240,7 @@ test("migration discovery rejects version/name metadata mismatches and missing r
   ]);
   assert.throws(
     () => discoverMigrations(missingDirectory, registeredMigrations),
-    /Registered migration file\(s\) are missing: 0002_order_archival\.mjs, 0003_navex_shipment_tracking\.mjs/
+    /Registered migration file\(s\) are missing: 0002_order_archival\.mjs, 0003_navex_shipment_tracking\.mjs, 0004_navex_manifest_sync\.mjs, 0005_product_sort_order\.mjs, 0006_product_promotions\.mjs/
   );
 });
 
@@ -502,6 +351,9 @@ test("baseline is recorded without changing the existing schema or rows", async 
     "0001_central_order_foundation",
     "0002_order_archival",
     "0003_navex_shipment_tracking",
+    "0004_navex_manifest_sync",
+    "0005_product_sort_order",
+    "0006_product_promotions",
   ]);
   const after = await verifyDatabase(db);
   assert.ok(status.every((item) => item.nameMatches && item.checksumMatches));
@@ -610,6 +462,183 @@ test("baseline rejects missing required objects and incompatible known columns",
     applyPendingMigrations(incompatible),
     /orders\.name: expected type TEXT, found INTEGER/
   );
+});
+
+test("recognized legacy baseline is adopted additively and the complete chain is repeatable", async (t) => {
+  const db = await createLegacyAdoptionDatabase(t);
+
+  const status = await applyPendingMigrations(db);
+  assert.deepEqual(status.map((item) => item.name), [
+    "0000_baseline",
+    "0001_central_order_foundation",
+    "0002_order_archival",
+    "0003_navex_shipment_tracking",
+    "0004_navex_manifest_sync",
+    "0005_product_sort_order",
+    "0006_product_promotions",
+  ]);
+  assert.ok(status.every((item) => item.applied && item.checksumMatches));
+
+  const order = await db.execute(
+    "SELECT id, product_id, designation, total, source FROM orders WHERE id = 31"
+  );
+  assert.deepEqual(order.rows[0], {
+    id: 31n,
+    product_id: "prod-1",
+    designation: "Item",
+    total: 23,
+    source: "legacy_unknown",
+  });
+  const items = await db.execute(
+    "SELECT id, order_id, product_id, product_name, qty, unit_price, line_total FROM order_items"
+  );
+  assert.deepEqual(items.rows, [
+    {
+      id: 41n,
+      order_id: 31n,
+      product_id: "prod-1",
+      product_name: "Synthetic product",
+      qty: 1n,
+      unit_price: 15,
+      line_total: 15,
+    },
+  ]);
+  const review = await db.execute(
+    "SELECT id, order_id, previous_status, new_status, reviewed_by, review_action FROM order_review_history"
+  );
+  assert.deepEqual(review.rows[0], {
+    id: 51n,
+    order_id: 31n,
+    previous_status: "pending_review",
+    new_status: "confirmed_new",
+    reviewed_by: "unknown",
+    review_action: "confirmed_new",
+  });
+  const product = await db.execute(
+    "SELECT id, name FROM products WHERE id = 'prod-1'"
+  );
+  assert.deepEqual(product.rows[0], {
+    id: "prod-1",
+    name: "Synthetic product",
+  });
+  await verifyNavexShipmentTracking(db);
+  await verifyNavexManifestSync(db);
+
+  const firstCounts = {};
+  for (const table of [
+    "products",
+    "orders",
+    "order_items",
+    "order_review_history",
+  ]) {
+    const result = await db.execute(`SELECT COUNT(*) AS count FROM "${table}"`);
+    firstCounts[table] = Number(result.rows[0].count);
+  }
+  const secondRun = await applyPendingMigrations(db);
+  const secondCounts = {};
+  for (const table of Object.keys(firstCounts)) {
+    const result = await db.execute(`SELECT COUNT(*) AS count FROM "${table}"`);
+    secondCounts[table] = Number(result.rows[0].count);
+  }
+  assert.ok(secondRun.every((item) => item.applied && item.checksumMatches));
+  assert.deepEqual(secondCounts, firstCounts);
+});
+
+test("legacy adoption accepts valid pre-existing additive objects without replacing their data", async (t) => {
+  const db = await createLegacyAdoptionDatabase(t, {
+    keepExportBatchSchema: true,
+    keepRateLimits: true,
+  });
+  await db.execute(
+    "INSERT INTO export_batches (id, order_count, confirmed_at) VALUES (9, 1, NULL)"
+  );
+  await db.execute(
+    "INSERT INTO rate_limits (key, window_start, count) VALUES ('hashed-key', 123, 2)"
+  );
+
+  await applyPendingMigrations(db);
+
+  const batches = await db.execute(
+    "SELECT id, order_count FROM export_batches WHERE id = 9"
+  );
+  const limits = await db.execute(
+    "SELECT key, window_start, count FROM rate_limits WHERE key = 'hashed-key'"
+  );
+  assert.deepEqual(batches.rows[0], { id: 9n, order_count: 1n });
+  assert.deepEqual(limits.rows[0], {
+    key: "hashed-key",
+    window_start: 123n,
+    count: 2n,
+  });
+});
+
+test("legacy adoption rejects unknown, partial, and conflicting schemas before writing", async (t) => {
+  const unknown = await createLegacyAdoptionDatabase(t, { unknownTable: true });
+  await assert.rejects(
+    applyPendingMigrations(unknown),
+    /unexpected table or view\(s\): unrecognized_legacy_data/
+  );
+  const partial = await createLegacyAdoptionDatabase(t, { partialSchema: true });
+  await assert.rejects(
+    applyPendingMigrations(partial),
+    /products: missing required table/
+  );
+  const conflicting = await createLegacyAdoptionDatabase(t);
+  await conflicting.execute(
+    "CREATE TABLE rate_limits (key TEXT PRIMARY KEY, window_start TEXT NOT NULL, count INTEGER NOT NULL)"
+  );
+  await assert.rejects(
+    applyPendingMigrations(conflicting),
+    /rate_limits\.window_start: expected type INTEGER, found TEXT/
+  );
+
+  for (const db of [unknown, partial, conflicting]) {
+    const ledger = await db.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    );
+    assert.equal(ledger.rows.length, 0);
+    const stillMissing = await db.execute("PRAGMA table_info(orders)");
+    assert.equal(
+      stillMissing.rows.some(
+        (column) => String(column.name) === "export_batch_id"
+      ),
+      false
+    );
+  }
+});
+
+test("failed legacy adoption rolls back all DDL and baseline recording, then recovers", async (t) => {
+  const db = await createLegacyAdoptionDatabase(t);
+
+  await assert.rejects(
+    applyPendingMigrations(db, {
+      faultAfterStatement: 2,
+      faultMigrationVersion: 0,
+    }),
+    /malformed JSON/
+  );
+  const orders = await db.execute("PRAGMA table_info(orders)");
+  assert.equal(
+    orders.rows.some((column) => String(column.name) === "export_batch_id"),
+    false
+  );
+  const history = await db.execute("PRAGMA table_info(order_review_history)");
+  assert.equal(
+    history.rows.some((column) => String(column.name) === "reviewed_by"),
+    false
+  );
+  const ledger = await db.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+  );
+  assert.equal(ledger.rows.length, 0);
+  const exportTable = await db.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'export_batches'"
+  );
+  assert.equal(exportTable.rows.length, 0);
+
+  const recovered = await applyPendingMigrations(db);
+  assert.equal(recovered.length, 7);
+  assert.ok(recovered.every((item) => item.applied));
 });
 
 test("baseline rejects missing or incompatible authoritative constraints", async (t) => {
@@ -801,13 +830,13 @@ test("read-only check reports an old ledger without treating it as a schema erro
 test("optional tables may be absent and unsupported order_parcels is left untouched", async (t) => {
   const db = await createSyntheticDatabase(t, { includeOptional: false });
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 4);
+  assert.equal(status.length, 7);
   const unknownTable = await createSyntheticDatabase(t, {
     includeOptional: false,
     includeUnknownOrderParcels: true,
   });
   const unknownStatus = await applyPendingMigrations(unknownTable);
-  assert.equal(unknownStatus.length, 4);
+  assert.equal(unknownStatus.length, 7);
   const parcel = await unknownTable.execute(
     "SELECT payload FROM order_parcels WHERE parcel_key = 'synthetic'"
   );
@@ -822,8 +851,265 @@ test("documented compatible legacy variants pass baseline validation", async (t)
     orderItemsForeignKey: true,
   });
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 4);
+  assert.equal(status.length, 7);
   await verifyDatabase(db);
+});
+
+test("0005 backfills zero sort positions by rowid and preserves product data", async (t) => {
+  const db = await createSyntheticDatabase(t, {
+    includeSortOrder: false,
+  });
+  for (const [id, name, price] of [
+    ["product-c", "First inserted", 11],
+    ["product-a", "Second inserted", 22],
+    ["product-b", "Third inserted", 33],
+  ]) {
+    await db.execute({
+      sql: `
+        INSERT INTO products (
+          id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+        ) VALUES (?, ?, 'pantalon', ?, '', '', '[]', '[]', '[]', 1)
+      `,
+      args: [id, name, price],
+    });
+  }
+  const before = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+     FROM products ORDER BY rowid`
+  );
+
+  const status = await applyPendingMigrations(db);
+  const after = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+       active, sort_order
+     FROM products ORDER BY rowid`
+  );
+
+  assert.equal(status.find((item) => item.version === 5)?.applied, true);
+  assert.deepEqual(
+    after.rows.map(({ sort_order, ...product }) => product),
+    before.rows
+  );
+  assert.deepEqual(after.rows.map((row) => Number(row.sort_order)), [10, 20, 30]);
+  await verifyProductSortOrder(db);
+});
+
+test("0005 leaves existing sort positions and product records unchanged", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  for (const [id, position] of [
+    ["product-first", 25],
+    ["product-second", 0],
+    ["product-third", 45],
+  ]) {
+    await db.execute({
+      sql: `
+        INSERT INTO products (
+          id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+          active, sort_order
+        ) VALUES (?, ?, 'pantalon', 10, '', '', '[]', '[]', '[]', 1, ?)
+      `,
+      args: [id, id, position],
+    });
+  }
+  const before = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+       active, sort_order
+     FROM products ORDER BY rowid`
+  );
+  await applyPendingMigrations(db);
+  const after = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+       active, sort_order
+     FROM products ORDER BY rowid`
+  );
+  assert.deepEqual(after.rows, before.rows);
+  assert.deepEqual(
+    after.rows.map((row) => [row.id, Number(row.sort_order)]),
+    [["product-first", 25], ["product-second", 0], ["product-third", 45]]
+  );
+  await verifyProductSortOrder(db);
+
+  const invalid = await createSyntheticDatabase(t);
+  await invalid.execute("ALTER TABLE products DROP COLUMN sort_order");
+  await invalid.execute(
+    "ALTER TABLE products ADD COLUMN sort_order TEXT NOT NULL DEFAULT '0'"
+  );
+  await assert.rejects(
+    verifyProductSortOrder(invalid),
+    /Existing products\.sort_order has an incompatible shape/
+  );
+});
+
+test("0005 rolls back a failed attempt and succeeds on retry without data loss", async (t) => {
+  const db = await createSyntheticDatabase(t, {
+    includeSortOrder: false,
+  });
+  await db.execute(`
+    INSERT INTO products (
+      id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+    ) VALUES ('product-retry', 'Retry product', 'pantalon', 77, '', '', '[]', '[]', '[]', 1)
+  `);
+  const before = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+     FROM products ORDER BY rowid`
+  );
+
+  await assert.rejects(
+    applyPendingMigrations(db, {
+      faultAfterStatement: 1,
+      faultMigrationVersion: 5,
+    }),
+    /0005_product_sort_order: statement 1 failed/
+  );
+  const rolledBackColumn = await db.execute("PRAGMA table_info(products)");
+  assert.equal(
+    rolledBackColumn.rows.some((column) => column.name === "sort_order"),
+    false
+  );
+  const ledger = await db.execute(
+    "SELECT version FROM schema_migrations WHERE version = 5"
+  );
+  assert.equal(ledger.rows.length, 0);
+
+  const retried = await applyPendingMigrations(db);
+  assert.equal(retried.find((item) => item.version === 5)?.applied, true);
+  const after = await db.execute(
+    `SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+       active, sort_order
+     FROM products ORDER BY rowid`
+  );
+  assert.deepEqual(
+    after.rows.map(({ sort_order, ...product }) => product),
+    before.rows
+  );
+  assert.equal(Number(after.rows[0].sort_order), 10);
+  const repeated = await applyPendingMigrations(db);
+  assert.equal(repeated.filter((item) => item.applied).length, 7);
+  const repeatRows = await db.execute(
+    "SELECT id, sort_order FROM products ORDER BY rowid"
+  );
+  assert.deepEqual(repeatRows.rows, after.rows.map(({ id, sort_order }) => ({ id, sort_order })));
+  assert.equal(
+    Number(
+      (await db.execute(
+        "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 5"
+      )).rows[0].count
+    ),
+    1
+  );
+});
+
+test("0006 adds a default-false promotion flag without changing product data", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  await db.execute(`
+    INSERT INTO products (
+      id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+      active, sort_order
+    ) VALUES ('product-promo', 'Promo product', 'pantalon', 90, '', '', '[]', '[]', '[]', 1, 25)
+  `);
+  const before = await db.execute(
+    "SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active, sort_order FROM products"
+  );
+
+  const status = await applyPendingMigrations(db);
+  const after = await db.execute(
+    "SELECT id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active, sort_order, is_promo FROM products"
+  );
+
+  assert.equal(status.find((item) => item.version === 6)?.applied, true);
+  assert.deepEqual(
+    after.rows.map(({ is_promo, ...product }) => product),
+    before.rows
+  );
+  assert.ok(after.rows.every((row) => Number(row.is_promo) === 0));
+  await verifyProductPromotions(db);
+});
+
+test("0006 validates a pre-existing compatible column and rejects incompatible columns", async (t) => {
+  const compatible = await createSyntheticDatabase(t, { includePromo: true });
+  await compatible.execute(`
+    INSERT INTO products (
+      id, name, category, price, desc_fr, desc_ar, images, colors, sizes,
+      active, sort_order, is_promo
+    ) VALUES ('promo-enabled', 'Enabled product', 'pantalon', 90, '', '', '[]', '[]', '[]', 1, 10, 1)
+  `);
+  const status = await applyPendingMigrations(compatible);
+  assert.equal(status.find((item) => item.version === 6)?.applied, true);
+  assert.equal(
+    Number(
+      (
+        await compatible.execute(
+          "SELECT is_promo FROM products WHERE id = 'promo-enabled'"
+        )
+      ).rows[0].is_promo
+    ),
+    1
+  );
+  await verifyProductPromotions(compatible);
+
+  const incompatible = await createSyntheticDatabase(t);
+  await incompatible.execute(
+    "ALTER TABLE products ADD COLUMN is_promo TEXT NOT NULL DEFAULT '0'"
+  );
+  await assert.rejects(
+    applyPendingMigrations(incompatible),
+    /Existing products\.is_promo has an incompatible shape/
+  );
+  const invalidLedger = await incompatible.execute(
+    "SELECT version FROM schema_migrations WHERE version = 6"
+  );
+  assert.equal(invalidLedger.rows.length, 0);
+});
+
+test("0006 rolls back a failed attempt, retries safely, and is idempotent", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  await db.execute(`
+    INSERT INTO products (
+      id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active
+    ) VALUES ('promo-retry', 'Retry product', 'pantalon', 120, '', '', '[]', '[]', '[]', 1)
+  `);
+
+  await assert.rejects(
+    applyPendingMigrations(db, {
+      faultAfterStatement: 1,
+      faultMigrationVersion: 6,
+    }),
+    /0006_product_promotions: statement 1 failed/
+  );
+  const rolledBackColumn = await db.execute("PRAGMA table_info(products)");
+  assert.equal(
+    rolledBackColumn.rows.some((column) => column.name === "is_promo"),
+    false
+  );
+  assert.equal(
+    (
+      await db.execute(
+        "SELECT version FROM schema_migrations WHERE version = 6"
+      )
+    ).rows.length,
+    0
+  );
+
+  await applyPendingMigrations(db);
+  await verifyProductPromotions(db);
+  const firstApply = await db.execute(
+    "SELECT id, is_promo FROM products WHERE id = 'promo-retry'"
+  );
+  await applyPendingMigrations(db);
+  const secondApply = await db.execute(
+    "SELECT id, is_promo FROM products WHERE id = 'promo-retry'"
+  );
+  assert.deepEqual(secondApply.rows, firstApply.rows);
+  assert.equal(
+    Number(
+      (
+        await db.execute(
+          "SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 6"
+        )
+      ).rows[0].count
+    ),
+    1
+  );
 });
 
 test("central-order migration adds REFERENCES columns with foreign_keys enabled", async (t) => {
@@ -865,7 +1151,7 @@ test("a failed migration batch rolls back intermediate DDL and can be retried", 
   assert.equal(partial.rows.length, 0);
   await assert.rejects(
     verifyDatabase(db),
-    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
+    /pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking, 0004_navex_manifest_sync, 0005_product_sort_order, 0006_product_promotions/
   );
   await db.execute(`
     INSERT INTO orders (
@@ -875,15 +1161,15 @@ test("a failed migration batch rolls back intermediate DDL and can be retried", 
       'prod-2', 'Item', 1, 15, 8, 23)
   `);
   const retried = await applyPendingMigrations(db);
-  assert.deepEqual(retried.map((item) => item.version), [0, 1, 2, 3]);
+  assert.deepEqual(retried.map((item) => item.version), [0, 1, 2, 3, 4, 5, 6]);
   const secondRun = await applyPendingMigrations(db);
-  assert.deepEqual(secondRun.map((item) => item.version), [0, 1, 2, 3]);
+  assert.deepEqual(secondRun.map((item) => item.version), [0, 1, 2, 3, 4, 5, 6]);
   assert.equal(
     Number(
       (await db.execute("SELECT COUNT(*) AS count FROM schema_migrations")).rows[0]
         .count
     ),
-    4
+    7
   );
   const foreignKeysAfter = await db.execute("PRAGMA foreign_keys");
   assert.equal(
@@ -903,7 +1189,7 @@ test("a compatible pre-existing partial object is verified and resumed", async (
     )
   `);
   const status = await applyPendingMigrations(db);
-  assert.equal(status.length, 4);
+  assert.equal(status.length, 7);
   const customerTable = await db.execute(
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'customers'"
   );
@@ -1084,7 +1370,7 @@ test("verify refuses a baseline ledger with pending migrations", async (t) => {
 
   await assert.rejects(
     verifyDatabase(db),
-    /Migration verification failed; pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking/
+    /Migration verification failed; pending migration\(s\): 0001_central_order_foundation, 0002_order_archival, 0003_navex_shipment_tracking, 0004_navex_manifest_sync, 0005_product_sort_order, 0006_product_promotions/
   );
 });
 
@@ -1348,7 +1634,7 @@ test("Navex migration backfills legacy parcels as candidates and resumes safely"
   );
   await assert.rejects(
     verifyDatabase(db),
-    /pending migration\(s\): 0003_navex_shipment_tracking/
+    /pending migration\(s\): 0003_navex_shipment_tracking, 0004_navex_manifest_sync, 0005_product_sort_order, 0006_product_promotions/
   );
 
   const status = await applyPendingMigrations(db);
@@ -1356,6 +1642,8 @@ test("Navex migration backfills legacy parcels as candidates and resumes safely"
   assert.equal(status.find((item) => item.version === 0)?.checksum, baselineChecksum);
   assert.equal(status.find((item) => item.version === 3)?.checksumMatches, true);
   await verifyNavexShipmentTracking(db);
+  assert.equal(status.find((item) => item.version === 4)?.applied, true);
+  await verifyNavexManifestSync(db);
   await verifyDatabase(db);
 
   const copied = await db.execute(`
@@ -1389,12 +1677,13 @@ test("Navex migration backfills legacy parcels as candidates and resumes safely"
     legacyBefore.rows
   );
 
-  await db.execute("DELETE FROM schema_migrations WHERE version = 3");
+  await db.execute("DELETE FROM schema_migrations WHERE version IN (3, 4, 5, 6)");
   await db.execute("DROP INDEX uq_navex_active_shipment_per_order");
   await db.execute("DROP TRIGGER navex_shipment_events_prevent_update");
   const resumed = await applyPendingMigrations(db);
   assert.equal(resumed.find((item) => item.version === 3)?.applied, true);
   await verifyNavexShipmentTracking(db);
+  await verifyNavexManifestSync(db);
   assert.equal(
     Number(
       (await db.execute(
@@ -1424,6 +1713,8 @@ test("Navex migration works without the optional legacy parcel table", async (t)
   const status = await applyPendingMigrations(db);
   await verifyNavexShipmentTracking(db);
   assert.equal(status.find((item) => item.version === 3)?.name, navexShipmentTracking.name);
+  assert.equal(status.find((item) => item.version === 4)?.name, navexManifestSync.name);
+  await verifyNavexManifestSync(db);
   assert.equal(
     (await db.execute(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'navex_parcels'"
@@ -1437,6 +1728,45 @@ test("Navex migration works without the optional legacy parcel table", async (t)
       )).rows[0].count
     ),
     0
+  );
+});
+
+test("Navex manifest sync migration adds an isolated retry ledger", async (t) => {
+  const db = await createSyntheticDatabase(t);
+  const legacyBefore = await db.execute("SELECT * FROM navex_parcels ORDER BY code");
+  await applyPendingMigrations(db);
+
+  await verifyNavexManifestSync(db);
+  const columns = await db.execute("PRAGMA table_info(navex_manifest_sync)");
+  assert.deepEqual(
+    columns.rows.map((column) => String(column.name)),
+    [
+      "manifest_id",
+      "manifest_date",
+      "processing_status",
+      "last_attempt_at",
+      "successful_at",
+      "attempt_count",
+      "error_code",
+      "created_at",
+      "updated_at",
+    ]
+  );
+  await db.execute({
+    sql: `INSERT INTO navex_manifest_sync (
+        manifest_id, processing_status, last_attempt_at
+      ) VALUES (?, ?, ?)`,
+    args: [42, "failed", "2026-12-16T10:00:00.000Z"],
+  });
+  assert.equal(
+    (await db.execute(
+      "SELECT processing_status FROM navex_manifest_sync WHERE manifest_id = 42"
+    )).rows[0].processing_status,
+    "failed"
+  );
+  assert.deepEqual(
+    (await db.execute("SELECT * FROM navex_parcels ORDER BY code")).rows,
+    legacyBefore.rows
   );
   const check = await checkDatabaseReadOnly(db);
   assert.equal(check.ok, true);
@@ -2070,12 +2400,21 @@ test("the plan is static SQL and target parsing uses only migration variables", 
     "0001_central_order_foundation",
     "0002_order_archival",
     "0003_navex_shipment_tracking",
+    "0004_navex_manifest_sync",
+    "0005_product_sort_order",
+    "0006_product_promotions",
   ]);
   assert.ok(plan[1].sql.some((sql) => sql.includes("legacy_unknown")));
   assert.ok(plan[2].sql.includes("ALTER TABLE orders ADD COLUMN archived_at TEXT"));
   assert.ok(plan[2].sql.some((sql) => sql.includes("idx_orders_archived_at")));
   assert.ok(
     plan[3].sql.some((sql) => sql.includes("navex_shipment_events"))
+  );
+  assert.ok(
+    plan[4].sql.some((sql) => sql.includes("navex_manifest_sync"))
+  );
+  assert.ok(
+    plan[6].sql.some((sql) => sql.includes("is_promo INTEGER NOT NULL DEFAULT 0"))
   );
   const target = resolveMigrationTarget(
     {

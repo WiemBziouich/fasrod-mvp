@@ -1,7 +1,11 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import db from "@/lib/db";
-import { getProducts, isProductSortOrderMissing } from "@/lib/products";
+import {
+  getProducts,
+  isProductPromoMissing,
+  isProductSortOrderMissing,
+} from "@/lib/products";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +21,7 @@ type ProductInput = {
   colors?: unknown;
   sizes?: unknown;
   active?: unknown;
+  isPromo?: unknown;
 };
 
 const text = (value: unknown, max: number) =>
@@ -29,6 +34,7 @@ function parseProduct(body: ProductInput) {
   const descFr = text(body.descFr, 2000);
   const descAr = text(body.descAr, 2000);
   const price = Number(body.price);
+  const isPromo = body.isPromo === undefined ? false : body.isPromo;
 
   const images = Array.isArray(body.images)
     ? body.images
@@ -89,6 +95,7 @@ function parseProduct(body: ProductInput) {
     !descAr ||
     !Number.isSafeInteger(price) ||
     price < 0 ||
+    typeof isPromo !== "boolean" ||
     images.length === 0 ||
     images.length > 20 ||
     images.some((image) => !validImage(image)) ||
@@ -125,6 +132,7 @@ function parseProduct(body: ProductInput) {
     colors,
     sizes,
     active: body.active !== false,
+    isPromo,
   };
 }
 
@@ -174,9 +182,9 @@ export async function POST(req: NextRequest) {
       sql: `
         INSERT INTO products (
           id, name, category, price, desc_fr, desc_ar,
-          images, colors, sizes, active, sort_order
+          images, colors, sizes, active, sort_order, is_promo
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       args: [
         product.id,
@@ -190,6 +198,7 @@ export async function POST(req: NextRequest) {
         JSON.stringify(product.sizes),
         product.active ? 1 : 0,
         sortOrder,
+        product.isPromo ? 1 : 0,
       ],
     });
     await tx.commit();
@@ -208,6 +217,16 @@ export async function POST(req: NextRequest) {
         {
           error: "product_sort_order_migration_required",
           message: "La migration de l'ordre des produits est requise.",
+        },
+        { status: 503 }
+      );
+    }
+
+    if (isProductPromoMissing(error)) {
+      return NextResponse.json(
+        {
+          error: "product_promo_migration_required",
+          message: "La migration du badge PROMO est requise.",
         },
         { status: 503 }
       );
