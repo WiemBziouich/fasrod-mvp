@@ -7,48 +7,71 @@ import { useEffect, useMemo, useState } from "react";
 import { Product } from "@/lib/data";
 import { useI18n } from "./I18n";
 
-export default function ProductGrid({ products }: { products: Product[] }) {
+export default function ProductGrid() {
   const { t } = useI18n();
 
   const [liveProducts, setLiveProducts] = useState<Product[]>([]);
   const [isLoadingProducts, setIsLoadingProducts] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [search, setSearch] = useState("");
 
   useEffect(() => {
     let cancelled = false;
+    let requestInFlight = false;
+    let refreshTimeout: number | undefined;
+    let retryDelay = 5000;
 
     async function loadProducts() {
-  try {
-    const response = await fetch("/api/products", {
-      cache: "no-store",
-      headers: { "Cache-Control": "no-cache" },
-    });
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const response = await fetch("/api/products", {
+          cache: "no-store",
+          headers: { "Cache-Control": "no-cache" },
+        });
 
-    if (!response.ok) {
-      throw new Error(`Erreur API : ${response.status}`);
+        if (!response.ok) {
+          throw new Error(`Erreur API : ${response.status}`);
+        }
+
+        const nextProducts = (await response.json()) as Product[];
+
+        if (!Array.isArray(nextProducts)) {
+          throw new Error("Réponse API des produits invalide.");
+        }
+        if (!cancelled) {
+          setLiveProducts(nextProducts);
+          setLoadError(false);
+        }
+        retryDelay = 5000;
+      } catch (error) {
+        console.error("Actualisation du catalogue échouée :", error);
+        if (!cancelled) {
+          setLiveProducts([]);
+          setLoadError(true);
+        }
+        retryDelay = Math.min(retryDelay * 2, 60_000);
+      } finally {
+        requestInFlight = false;
+        if (!cancelled) {
+          setIsLoadingProducts(false);
+          refreshTimeout = window.setTimeout(loadProducts, retryDelay);
+        }
+      }
     }
 
-    const nextProducts = (await response.json()) as Product[];
-
-    if (!cancelled && Array.isArray(nextProducts)) {
-      setLiveProducts(nextProducts);
-    }
-  } catch (error) {
-    console.error("Actualisation du catalogue échouée :", error);
-  } finally {
-    if (!cancelled) {
-      setIsLoadingProducts(false);
-    }
-  }
-}
-
-    const refresh = () => void loadProducts();
+    const refresh = () => {
+      if (refreshTimeout !== undefined) {
+        window.clearTimeout(refreshTimeout);
+        refreshTimeout = undefined;
+      }
+      void loadProducts();
+    };
     const refreshWhenVisible = () => {
       if (document.visibilityState === "visible") refresh();
     };
 
     refresh();
-    const interval = window.setInterval(refresh, 5000);
     document.addEventListener("visibilitychange", refreshWhenVisible);
 
     let channel: BroadcastChannel | null = null;
@@ -59,7 +82,9 @@ export default function ProductGrid({ products }: { products: Product[] }) {
 
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
+      if (refreshTimeout !== undefined) {
+        window.clearTimeout(refreshTimeout);
+      }
       document.removeEventListener("visibilitychange", refreshWhenVisible);
       channel?.close();
     };
@@ -145,6 +170,10 @@ export default function ProductGrid({ products }: { products: Product[] }) {
 
       {isLoadingProducts ? (
         <p className="muted">Chargement des articles...</p>
+      ) : loadError ? (
+        <p className="muted" role="alert">
+          Impossible de charger les articles. La connexion sera réessayée automatiquement.
+        </p>
       ) : filteredProducts.length > 0 ? (
 
         <div className="grid">
@@ -158,6 +187,10 @@ export default function ProductGrid({ products }: { products: Product[] }) {
             >
 
               <div className="card-image">
+
+                {p.isPromo && (
+                  <span className="promo-badge">PROMO</span>
+                )}
 
                 <Image
                   src={p.images[0]}

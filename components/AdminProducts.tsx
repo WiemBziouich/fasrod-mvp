@@ -26,6 +26,7 @@ type FormState = {
   variants: Variant[];
   sizes: string;
   active: boolean;
+  isPromo: boolean;
 };
 
 const makeVariant = (): Variant => ({
@@ -58,6 +59,7 @@ const blank = (): FormState => ({
   variants: [{ ...makeVariant(), name: "Noir", hex: "#111111" }],
   sizes: "XS, S, M, L, XL, XXL",
   active: true,
+  isPromo: false,
 });
 
 function fromProduct(p: Product): FormState {
@@ -84,6 +86,7 @@ function fromProduct(p: Product): FormState {
     })),
     sizes: p.sizes.join(", "),
     active: p.active,
+    isPromo: p.isPromo,
   };
 }
 
@@ -335,6 +338,7 @@ export default function AdminProducts({
       colors: variants,
       sizes,
       active: form.active,
+      isPromo: form.isPromo,
     };
 
     const editing = products.some((p) => p.id === id);
@@ -365,6 +369,7 @@ export default function AdminProducts({
         colors: variants,
         sizes,
         active: payload.active,
+        isPromo: payload.isPromo,
       };
 
       setProducts((current) =>
@@ -400,6 +405,7 @@ export default function AdminProducts({
       colors: product.colors,
       sizes: product.sizes,
       active: !product.active,
+      isPromo: product.isPromo,
     };
 
     setBusy(true);
@@ -562,6 +568,11 @@ export default function AdminProducts({
           <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <input type="checkbox" checked={form.active} onChange={(e) => update("active", e.target.checked)} />
             Produit visible dans le catalogue
+          </label>
+
+          <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="checkbox" checked={form.isPromo} onChange={(e) => update("isPromo", e.target.checked)} />
+            Afficher le badge PROMO
           </label>
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

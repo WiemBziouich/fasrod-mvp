@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import db from "@/lib/db";
+import { isProductPromoMissing } from "@/lib/products";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,7 @@ type ProductInput = {
   colors?: unknown;
   sizes?: unknown;
   active?: unknown;
+  isPromo?: unknown;
 };
 
 const text = (value: unknown, max: number) =>
@@ -105,7 +107,8 @@ function parseProduct(body: ProductInput) {
         color.images.some((image) => !validImage(image))
     ) ||
     sizes.length === 0 ||
-    typeof body.active !== "boolean"
+    typeof body.active !== "boolean" ||
+    typeof body.isPromo !== "boolean"
   ) {
     return null;
   }
@@ -128,6 +131,7 @@ function parseProduct(body: ProductInput) {
     colors,
     sizes,
     active: body.active,
+    isPromo: body.isPromo,
   };
 }
 
@@ -169,7 +173,8 @@ export async function PUT(
           images = ?,
           colors = ?,
           sizes = ?,
-          active = ?
+          active = ?,
+          is_promo = ?
         WHERE id = ?
       `,
       args: [
@@ -182,6 +187,7 @@ export async function PUT(
         JSON.stringify(product.colors),
         JSON.stringify(product.sizes),
         product.active ? 1 : 0,
+        product.isPromo ? 1 : 0,
         id,
       ],
     });
@@ -195,6 +201,15 @@ export async function PUT(
 
     return NextResponse.json({ ok: true });
   } catch (error) {
+    if (isProductPromoMissing(error)) {
+      return NextResponse.json(
+        {
+          error: "product_promo_migration_required",
+          message: "La migration du badge PROMO est requise.",
+        },
+        { status: 503 }
+      );
+    }
     console.error("PUT product failed:", error);
 
     return NextResponse.json(

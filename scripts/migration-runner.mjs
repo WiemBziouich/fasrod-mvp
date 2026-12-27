@@ -4,10 +4,14 @@ import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { isIP } from "node:net";
 import { fileURLToPath } from "node:url";
+import { LEGACY_BASELINE_ADOPTION } from "./legacy-baseline-adoption.mjs";
 import * as baseline from "./migrations/0000_baseline.mjs";
 import * as foundation from "./migrations/0001_central_order_foundation.mjs";
 import * as archival from "./migrations/0002_order_archival.mjs";
 import * as navexShipmentTracking from "./migrations/0003_navex_shipment_tracking.mjs";
+import * as navexManifestSync from "./migrations/0004_navex_manifest_sync.mjs";
+import * as productSortOrder from "./migrations/0005_product_sort_order.mjs";
+import * as productPromotions from "./migrations/0006_product_promotions.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_DIRECTORY = resolve(SCRIPT_DIR, "migrations");
@@ -16,6 +20,9 @@ const MIGRATION_REGISTRY = new Map([
   ["0001_central_order_foundation.mjs", foundation],
   ["0002_order_archival.mjs", archival],
   ["0003_navex_shipment_tracking.mjs", navexShipmentTracking],
+  ["0004_navex_manifest_sync.mjs", navexManifestSync],
+  ["0005_product_sort_order.mjs", productSortOrder],
+  ["0006_product_promotions.mjs", productPromotions],
 ]);
 const MIGRATIONS = discoverMigrations(
   MIGRATION_DIRECTORY,
@@ -742,7 +749,11 @@ export async function verifyPreservationEvidence(migrationStatus) {
       `${migrationStatus.name}: migration-time data-preservation evidence is missing or unsupported.`
     );
   }
-  for (const table of ["orders", "order_items"]) {
+  const preservedTables =
+    migrationStatus.version === productSortOrder.version
+      ? ["orders", "order_items", "products"]
+      : ["orders", "order_items"];
+  for (const table of preservedTables) {
     const before = evidence.before?.[table];
     const after = evidence.after?.[table];
     if (
@@ -941,8 +952,20 @@ async function applyPreservingMigration(
   checksum,
   baselineMetadata,
   buildStatements,
-  options
+  options,
+  additionalPreservation = null
 ) {
+  if (additionalPreservation) {
+    return applyPreservingMigrationTransaction(
+      db,
+      migration,
+      checksum,
+      baselineMetadata,
+      buildStatements,
+      options,
+      additionalPreservation
+    );
+  }
   await inspectBaselineSchema(db);
   await verifyBaselineSchema(db, baselineMetadata);
   const before = await fingerprintBaselineData(db, baselineMetadata);
@@ -1010,6 +1033,139 @@ async function applyPreservingMigration(
   return metadata.preservation;
 }
 
+async function fingerprintAdditionalTables(db, baselineMetadata, tableColumns) {
+  const fingerprints = {};
+  for (const [table, excludedColumns] of Object.entries(tableColumns)) {
+    const schema = baselineMetadata?.schema?.[table];
+    if (!Array.isArray(schema)) {
+      throw new Error(
+        `${table}: baseline schema manifest is missing for preservation verification.`
+      );
+    }
+    const excluded = new Set(excludedColumns);
+    const columns = schema
+      .map((column) => column.name)
+      .filter((name) => !excluded.has(name));
+    if (!columns.includes("id")) {
+      throw new Error(
+        `${table}: baseline schema manifest has no id column for preservation verification.`
+      );
+    }
+    fingerprints[table] = await fingerprintTable(db, table, columns);
+  }
+  return fingerprints;
+}
+
+async function applyPreservingMigrationTransaction(
+  db,
+  migration,
+  checksum,
+  baselineMetadata,
+  buildStatements,
+  options,
+  additionalPreservation
+) {
+  const tx = await db.transaction("write");
+  let phase = "pre-migration validation";
+  try {
+    await inspectBaselineSchema(tx);
+    await verifyBaselineSchema(tx, baselineMetadata);
+    const before = await fingerprintBaselineData(tx, baselineMetadata);
+    if (!before.ok) {
+      throw new Error(
+        `Could not establish pre-migration data fingerprints:\n- ${before.differences.join("\n- ")}`
+      );
+    }
+    const additionalBefore = await fingerprintAdditionalTables(
+      tx,
+      baselineMetadata,
+      additionalPreservation.tables
+    );
+    const statements = await buildStatements(tx);
+    for (const [index, statement] of statements.entries()) {
+      phase = `statement ${index + 1}`;
+      await tx.execute(statement);
+      if (
+        options.faultAfterStatement === index + 1 &&
+        (options.faultMigrationVersion == null ||
+          options.faultMigrationVersion === migration.version)
+      ) {
+        await tx.execute("SELECT json('injected migration failure')");
+      }
+    }
+
+    phase = "post-migration schema validation";
+    await additionalPreservation.verify(tx);
+    phase = "post-migration data validation";
+    const after = await fingerprintBaselineData(tx, baselineMetadata);
+    if (!after.ok) {
+      throw new Error(
+        `Could not establish post-migration data fingerprints:\n- ${after.differences.join("\n- ")}`
+      );
+    }
+    const additionalAfter = await fingerprintAdditionalTables(
+      tx,
+      baselineMetadata,
+      additionalPreservation.tables
+    );
+    const beforeFingerprints = {
+      ...before.actual,
+      ...additionalBefore,
+    };
+    const afterFingerprints = {
+      ...after.actual,
+      ...additionalAfter,
+    };
+    for (const table of Object.keys(beforeFingerprints)) {
+      if (
+        beforeFingerprints[table].count !== afterFingerprints[table].count ||
+        beforeFingerprints[table].sha256 !== afterFingerprints[table].sha256
+      ) {
+        throw new Error(
+          `${migration.name} changed ${table}: row count or SHA-256 differs inside the migration transaction.`
+        );
+      }
+    }
+
+    const metadata = {
+      preservation: {
+        algorithm: "canonical-sha256-v1",
+        before: beforeFingerprints,
+        after: afterFingerprints,
+      },
+    };
+    phase = "migration ledger recording";
+    await tx.execute({
+      sql: `
+        INSERT INTO schema_migrations (version, name, checksum, metadata_json)
+        VALUES (?, ?, ?, ?)
+      `,
+      args: [
+        migration.version,
+        migration.name,
+        checksum,
+        JSON.stringify(metadata),
+      ],
+    });
+    await tx.commit();
+    return metadata.preservation;
+  } catch (error) {
+    try {
+      await tx.rollback();
+    } catch (rollbackError) {
+      throw new AggregateError(
+        [error, rollbackError],
+        `${migration.name} failed during ${phase}, and its transaction rollback also failed.`
+      );
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${migration.name}: ${phase} failed; original error: ${message}`,
+      { cause: error }
+    );
+  }
+}
+
 async function executeMigrationBatch(db, migration, statements) {
   try {
     await db.batch(statements, "write");
@@ -1046,7 +1202,19 @@ async function applyBaseline(db, checksum, existingRows, options) {
       "A migration ledger exists without the required 0000_baseline record; refusing to adopt it."
     );
   }
-  const metadata = await captureBaselineSchema(db);
+  let metadata;
+  try {
+    metadata = await captureBaselineSchema(db);
+  } catch (error) {
+    if (
+      existingRows !== null ||
+      !isRecognizedLegacyBaselineMismatch(error)
+    ) {
+      throw error;
+    }
+    await adoptLegacyBaseline(db, checksum, options);
+    return;
+  }
   const statements = [];
   if (!existingRows) statements.push(baseline.ledgerSql);
   statements.push({
@@ -1068,6 +1236,275 @@ async function applyBaseline(db, checksum, existingRows, options) {
     statements.splice(1, 0, "SELECT json('injected migration failure')");
   }
   await executeMigrationBatch(db, baseline, statements);
+}
+
+function baselinePreflightErrors(error) {
+  const prefix = "Legacy schema preflight failed:\n- ";
+  if (!(error instanceof Error) || !error.message.startsWith(prefix)) {
+    return null;
+  }
+  return error.message
+    .slice(prefix.length)
+    .split("\n- ")
+    .filter(Boolean);
+}
+
+function isRecognizedLegacyBaselineMismatch(error) {
+  const errors = baselinePreflightErrors(error);
+  return (
+    errors !== null &&
+    errors.length > 0 &&
+    errors.every((item) =>
+      LEGACY_BASELINE_ADOPTION.missingSchemaErrors.has(item)
+    )
+  );
+}
+
+async function assertRecognizedLegacyCatalog(db) {
+  const tables = await getTables(db);
+  const allowedTables = new Set([
+    ...Object.keys(baseline.expectedTables),
+    "sqlite_sequence",
+  ]);
+  const unexpectedTables = [...tables.keys()].filter(
+    (name) => !allowedTables.has(name)
+  );
+  if (unexpectedTables.length) {
+    throw new Error(
+      `Legacy baseline adoption refused unexpected table or view(s): ${unexpectedTables.sort().join(", ")}.`
+    );
+  }
+
+  const allowedIndexes = new Set([
+    ...baseline.expectedIndexes.map(([name]) => name),
+    ...LEGACY_BASELINE_ADOPTION.additionalIndexes,
+  ]);
+  for (const tableName of Object.keys(baseline.expectedTables)) {
+    if (!tables.has(tableName) || String(tables.get(tableName).type) !== "table") {
+      continue;
+    }
+    const signature = baseline.expectedTables[tableName];
+    const allowedColumns = new Set([
+      ...Object.keys(signature.columns),
+      ...Object.keys(signature.optionalColumns ?? {}),
+      ...(LEGACY_BASELINE_ADOPTION.additionalColumns[tableName] ?? []),
+    ]);
+    const unexpectedColumns = (await getColumns(db, tableName))
+      .map((column) => String(column.name))
+      .filter((name) => !allowedColumns.has(name));
+    if (unexpectedColumns.length) {
+      throw new Error(
+        `Legacy baseline adoption refused unexpected column(s) in ${tableName}: ${unexpectedColumns.sort().join(", ")}.`
+      );
+    }
+
+    for (const index of await getIndexes(db, tableName)) {
+      const name = String(index.name);
+      if (name.startsWith("sqlite_autoindex_")) continue;
+      if (!allowedIndexes.has(name)) {
+        throw new Error(
+          `Legacy baseline adoption refused unexpected index ${name}.`
+        );
+      }
+      if (name === "idx_order_items_order_id") {
+        const keyParts = await indexKeyParts(db, name);
+        if (
+          tableName !== "order_items" ||
+          Number(index.unique) !== 0 ||
+          Number(index.partial ?? 0) !== 0 ||
+          !sameStringArray(await indexColumns(db, name), ["order_id"]) ||
+          keyParts.length !== 1 ||
+          keyParts[0].name !== "order_id" ||
+          keyParts[0].descending !== 0 ||
+          keyParts[0].collation !== "BINARY"
+        ) {
+          throw new Error(
+            "Legacy baseline adoption refused an incompatible idx_order_items_order_id."
+          );
+        }
+      }
+    }
+  }
+
+  const triggers = await db.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+  );
+  if (triggers.rows.length) {
+    throw new Error(
+      `Legacy baseline adoption refused unexpected trigger(s): ${triggers.rows.map((row) => String(row.name)).sort().join(", ")}.`
+    );
+  }
+}
+
+async function legacyAdoptionStatements(db) {
+  const tables = await getTables(db);
+  const indexes = new Set();
+  for (const tableName of Object.keys(baseline.expectedTables)) {
+    if (!tables.has(tableName) || String(tables.get(tableName).type) !== "table") {
+      continue;
+    }
+    for (const index of await getIndexes(db, tableName)) {
+      indexes.add(String(index.name));
+    }
+  }
+  const columns = new Map();
+  for (const tableName of ["orders", "order_review_history"]) {
+    columns.set(
+      tableName,
+      new Set(
+        (await getColumns(db, tableName)).map((column) => String(column.name))
+      )
+    );
+  }
+  return LEGACY_BASELINE_ADOPTION.operations.filter((operation) => {
+    if (operation.kind === "column") {
+      return !columns.get(operation.table)?.has(operation.name);
+    }
+    if (operation.kind === "table") {
+      return !tables.has(operation.name);
+    }
+    return !indexes.has(operation.name);
+  });
+}
+
+async function captureLegacyTableManifest(db) {
+  const tables = await getTables(db);
+  const manifest = {};
+  for (const table of Object.keys(baseline.expectedTables)) {
+    if (!tables.has(table) || String(tables.get(table).type) !== "table") {
+      continue;
+    }
+    const columns = await getColumns(db, table);
+    const primaryKeys = columns
+      .filter((column) => Number(column.pk ?? 0) > 0)
+      .sort((left, right) => Number(left.pk) - Number(right.pk));
+    if (primaryKeys.length !== 1) {
+      throw new Error(
+        `Legacy baseline adoption cannot fingerprint ${table}: expected a single-column primary key.`
+      );
+    }
+    manifest[table] = {
+      columns: columns.map((column) => String(column.name)),
+      primaryKey: String(primaryKeys[0].name),
+    };
+  }
+  return manifest;
+}
+
+async function fingerprintLegacyTables(db, manifest) {
+  const fingerprints = {};
+  for (const [table, schema] of Object.entries(manifest)) {
+    const quotedColumns = schema.columns.map(quoteIdentifier).join(", ");
+    const quotedTable = quoteIdentifier(table);
+    const quotedKey = quoteIdentifier(schema.primaryKey);
+    const hash = createHash("sha256");
+    hash.update(JSON.stringify(schema.columns));
+    let count = 0n;
+    let lastKey = null;
+    while (true) {
+      const result =
+        lastKey === null
+          ? await db.execute(
+              `SELECT ${quotedColumns} FROM ${quotedTable} ORDER BY ${quotedKey} LIMIT 500`
+            )
+          : await db.execute({
+              sql: `SELECT ${quotedColumns} FROM ${quotedTable} WHERE ${quotedKey} > ? ORDER BY ${quotedKey} LIMIT 500`,
+              args: [lastKey],
+            });
+      if (!result.rows.length) break;
+      for (const row of result.rows) {
+        const canonical = JSON.stringify(
+          schema.columns.map((column) => canonicalValue(row[column]))
+        );
+        hash.update(`${Buffer.byteLength(canonical, "utf8")}:${canonical}\n`);
+      }
+      count += BigInt(result.rows.length);
+      lastKey = result.rows[result.rows.length - 1][schema.primaryKey];
+    }
+    fingerprints[table] = {
+      count: count.toString(),
+      sha256: hash.digest("hex"),
+    };
+  }
+  return fingerprints;
+}
+
+function assertSameFingerprints(before, after) {
+  for (const table of Object.keys(before)) {
+    if (
+      before[table].count !== after[table].count ||
+      before[table].sha256 !== after[table].sha256
+    ) {
+      throw new Error(
+        `Legacy baseline adoption changed existing ${table} rows or values.`
+      );
+    }
+  }
+}
+
+async function adoptLegacyBaseline(db, checksum, options) {
+  const tx = await db.transaction("write");
+  try {
+    let preflightPassed = false;
+    try {
+      await inspectBaselineSchema(tx);
+      preflightPassed = true;
+    } catch (error) {
+      if (!isRecognizedLegacyBaselineMismatch(error)) throw error;
+    }
+    await assertRecognizedLegacyCatalog(tx);
+    if (!preflightPassed) {
+      const manifest = await captureLegacyTableManifest(tx);
+      const before = await fingerprintLegacyTables(tx, manifest);
+      const operations = await legacyAdoptionStatements(tx);
+      let statementsApplied = 0;
+      for (const operation of operations) {
+        await tx.execute(operation.sql);
+        statementsApplied += 1;
+        if (
+          options.faultAfterStatement === statementsApplied &&
+          options.faultMigrationVersion === BASELINE_VERSION
+        ) {
+          await tx.execute("SELECT json('injected migration failure')");
+        }
+      }
+      await inspectBaselineSchema(tx);
+      const after = await fingerprintLegacyTables(tx, manifest);
+      assertSameFingerprints(before, after);
+      const integrity = await tx.execute("PRAGMA foreign_key_check");
+      if (integrity.rows.length) {
+        throw new Error(
+          "Legacy baseline adoption refused because foreign-key integrity check failed."
+        );
+      }
+    }
+
+    const metadata = await captureBaselineSchema(tx);
+    await tx.execute(baseline.ledgerSql);
+    await tx.execute({
+      sql: `
+        INSERT INTO schema_migrations (version, name, checksum, metadata_json)
+        VALUES (?, ?, ?, ?)
+      `,
+      args: [
+        baseline.version,
+        baseline.name,
+        checksum,
+        JSON.stringify(metadata),
+      ],
+    });
+    await tx.commit();
+  } catch (error) {
+    try {
+      await tx.rollback();
+    } catch (rollbackError) {
+      throw new AggregateError(
+        [error, rollbackError],
+        "Legacy baseline adoption failed and its transaction rollback also failed."
+      );
+    }
+    throw error;
+  }
 }
 
 async function validateExistingTable(db, table) {
@@ -1451,6 +1888,90 @@ export async function verifyNavexShipmentTracking(db) {
   }
 }
 
+async function navexManifestSyncStatements(db) {
+  const statements = [];
+  for (const table of navexManifestSync.tables) {
+    if (!(await validateExistingTable(db, table))) {
+      statements.push(table.sql);
+    }
+  }
+  for (const index of navexManifestSync.indexes) {
+    if (!(await validateExistingIndex(db, index))) {
+      statements.push(index.sql);
+    }
+  }
+  return statements;
+}
+
+async function productSortOrderStatements(db) {
+  const statements = [];
+  if (!(await validateExistingColumn(db, productSortOrder.column))) {
+    statements.push(productSortOrder.column.sql);
+    statements.push(productSortOrder.assignUnsetSortOrderSql);
+  }
+  return statements;
+}
+
+export async function verifyProductSortOrder(db) {
+  const errors = [];
+  try {
+    if (!(await validateExistingColumn(db, productSortOrder.column))) {
+      errors.push("column products.sort_order: missing");
+    }
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error));
+  }
+  if (errors.length) {
+    throw new Error(
+      `Product sort-order schema verification failed:\n- ${errors.join("\n- ")}`
+    );
+  }
+}
+
+async function productPromotionStatements(db) {
+  if (await validateExistingColumn(db, productPromotions.column)) return [];
+  return [productPromotions.column.sql];
+}
+
+export async function verifyProductPromotions(db) {
+  if (!(await validateExistingColumn(db, productPromotions.column))) {
+    throw new Error("Product promotion schema verification failed: products.is_promo is missing.");
+  }
+  const invalid = await db.execute(
+    "SELECT 1 AS present FROM products WHERE is_promo NOT IN (0, 1) LIMIT 1"
+  );
+  if (invalid.rows.length) {
+    throw new Error("Product promotion schema verification failed: products.is_promo must contain only 0 or 1.");
+  }
+}
+
+export async function verifyNavexManifestSync(db) {
+  const errors = [];
+  for (const table of navexManifestSync.tables) {
+    try {
+      if (!(await validateExistingTable(db, table))) {
+        errors.push(`table ${table.name}: missing`);
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  for (const index of navexManifestSync.indexes) {
+    try {
+      if (!(await validateExistingIndex(db, index))) {
+        errors.push(`index ${index.name}: missing`);
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (errors.length) {
+    throw new Error(
+      `Navex manifest-sync schema verification failed:\n- ${errors.join("\n- ")}`
+    );
+  }
+}
+
 export async function applyPendingMigrations(db, options = {}) {
   assertMigrationDirectoryIsCurrent();
   const initialRows = await getLedger(db);
@@ -1541,6 +2062,65 @@ export async function applyPendingMigrations(db, options = {}) {
     );
   }
   await verifyNavexShipmentTracking(db);
+  const afterShipmentTracking = await getMigrationStatus(db);
+  assertMigrationLedger(afterShipmentTracking);
+  const manifestSyncStatus = afterShipmentTracking.find(
+    (item) => item.version === navexManifestSync.version
+  );
+  if (!manifestSyncStatus?.applied) {
+    const checksum = await migrationChecksum(navexManifestSync);
+    await applyPreservingMigration(
+      db,
+      navexManifestSync,
+      checksum,
+      baselineMetadata,
+      navexManifestSyncStatements,
+      options
+    );
+  }
+  await verifyNavexManifestSync(db);
+  const afterManifestSync = await getMigrationStatus(db);
+  assertMigrationLedger(afterManifestSync);
+  const productSortOrderStatus = afterManifestSync.find(
+    (item) => item.version === productSortOrder.version
+  );
+  if (!productSortOrderStatus?.applied) {
+    const checksum = await migrationChecksum(productSortOrder);
+    await applyPreservingMigration(
+      db,
+      productSortOrder,
+      checksum,
+      baselineMetadata,
+      productSortOrderStatements,
+      options,
+      {
+        tables: { products: ["sort_order"] },
+        verify: verifyProductSortOrder,
+      }
+    );
+  }
+  await verifyProductSortOrder(db);
+  const afterProductSortOrder = await getMigrationStatus(db);
+  assertMigrationLedger(afterProductSortOrder);
+  const productPromotionsStatus = afterProductSortOrder.find(
+    (item) => item.version === productPromotions.version
+  );
+  if (!productPromotionsStatus?.applied) {
+    const checksum = await migrationChecksum(productPromotions);
+    await applyPreservingMigration(
+      db,
+      productPromotions,
+      checksum,
+      baselineMetadata,
+      productPromotionStatements,
+      options,
+      {
+        tables: { products: ["is_promo"] },
+        verify: verifyProductPromotions,
+      }
+    );
+  }
+  await verifyProductPromotions(db);
   const finalStatus = await getMigrationStatus(db);
   assertMigrationLedger(finalStatus);
   for (const migrationStatus of finalStatus) {
@@ -1594,6 +2174,27 @@ export async function verifyDatabase(db) {
   if (shipmentTrackingStatus?.applied) {
     await verifyPreservationEvidence(shipmentTrackingStatus);
     await verifyNavexShipmentTracking(db);
+  }
+  const manifestSyncStatus = status.find(
+    (item) => item.version === navexManifestSync.version
+  );
+  if (manifestSyncStatus?.applied) {
+    await verifyPreservationEvidence(manifestSyncStatus);
+    await verifyNavexManifestSync(db);
+  }
+  const productSortOrderStatus = status.find(
+    (item) => item.version === productSortOrder.version
+  );
+  if (productSortOrderStatus?.applied) {
+    await verifyPreservationEvidence(productSortOrderStatus);
+    await verifyProductSortOrder(db);
+  }
+  const productPromotionsStatus = status.find(
+    (item) => item.version === productPromotions.version
+  );
+  if (productPromotionsStatus?.applied) {
+    await verifyPreservationEvidence(productPromotionsStatus);
+    await verifyProductPromotions(db);
   }
   return { status, data };
 }

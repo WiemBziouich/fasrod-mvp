@@ -142,10 +142,12 @@ test(
       server = await startServer(output);
       const legacyListResponse = await fetch(`${server.baseUrl}/api/products`);
       assert.equal(legacyListResponse.status, 200);
+      const legacyProducts = await legacyListResponse.json();
       assert.deepEqual(
-        (await legacyListResponse.json()).map((product) => product.id),
+        legacyProducts.map((item) => item.id),
         ["product-first", "product-second"]
       );
+      assert.ok(legacyProducts.every((item) => item.isPromo === false));
 
       const product = {
         id: "product-new",
@@ -158,6 +160,7 @@ test(
         colors: [{ name: "Noir", hex: "#000000", images: ["/products/test.png"] }],
         sizes: ["M"],
         active: true,
+        isPromo: true,
       };
       const headers = {
         "Content-Type": "application/json",
@@ -259,6 +262,36 @@ test(
         ["product-second", "product-first"]
       );
 
+      const createBeforePromoMigration = await fetch(
+        `${server.baseUrl}/api/admin/products`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(product),
+        }
+      );
+      assert.equal(createBeforePromoMigration.status, 503);
+      assert.equal(
+        (await createBeforePromoMigration.json()).error,
+        "product_promo_migration_required"
+      );
+      const updateBeforePromoMigration = await fetch(
+        `${server.baseUrl}/api/admin/products/product-first`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify(product),
+        }
+      );
+      assert.equal(updateBeforePromoMigration.status, 503);
+      assert.equal(
+        (await updateBeforePromoMigration.json()).error,
+        "product_promo_migration_required"
+      );
+      await db.execute(
+        "ALTER TABLE products ADD COLUMN is_promo INTEGER NOT NULL DEFAULT 0"
+      );
+
       const created = await fetch(`${server.baseUrl}/api/admin/products`, {
         method: "POST",
         headers,
@@ -269,13 +302,64 @@ test(
         Number(
           (
             await db.execute({
-              sql: "SELECT sort_order FROM products WHERE id = ?",
+              sql: "SELECT sort_order, price, is_promo FROM products WHERE id = ?",
               args: [product.id],
             })
           ).rows[0].sort_order
         ),
         0
       );
+      const createdRecord = (
+        await db.execute({
+          sql: "SELECT price, is_promo FROM products WHERE id = ?",
+          args: [product.id],
+        })
+      ).rows[0];
+      assert.equal(Number(createdRecord.price), product.price);
+      assert.equal(Number(createdRecord.is_promo), 1);
+      const createdListing = await (
+        await fetch(`${server.baseUrl}/api/products`)
+      ).json();
+      assert.equal(
+        createdListing.find((item) => item.id === product.id).isPromo,
+        true
+      );
+
+      const enabledUpdate = await fetch(
+        `${server.baseUrl}/api/admin/products/${product.id}`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ ...product, price: 90, isPromo: true }),
+        }
+      );
+      assert.equal(enabledUpdate.status, 200);
+      const enabledRecord = (
+        await db.execute({
+          sql: "SELECT price, is_promo FROM products WHERE id = ?",
+          args: [product.id],
+        })
+      ).rows[0];
+      assert.equal(Number(enabledRecord.price), 90);
+      assert.equal(Number(enabledRecord.is_promo), 1);
+
+      const disabledUpdate = await fetch(
+        `${server.baseUrl}/api/admin/products/${product.id}`,
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ ...product, price: 120, isPromo: false }),
+        }
+      );
+      assert.equal(disabledUpdate.status, 200);
+      const disabledRecord = (
+        await db.execute({
+          sql: "SELECT price, is_promo FROM products WHERE id = ?",
+          args: [product.id],
+        })
+      ).rows[0];
+      assert.equal(Number(disabledRecord.price), 120);
+      assert.equal(Number(disabledRecord.is_promo), 0);
       assert.deepEqual(
         (await (await fetch(`${server.baseUrl}/api/products`)).json()).map(
           (item) => item.id
