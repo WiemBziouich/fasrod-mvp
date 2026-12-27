@@ -48,6 +48,7 @@ export type Product = {
   colors: ProductColor[];
   sizes: string[];
   active: boolean;
+  isPromo: boolean;
 };
 
 const SIZES = ["XS", "S", "M", "L", "XL", "XXL"];
@@ -95,6 +96,7 @@ export const DEFAULT_PRODUCTS: Product[] = [
 
     sizes: SIZES,
     active: true,
+    isPromo: false,
   },
 
   {
@@ -121,5 +123,6 @@ export const DEFAULT_PRODUCTS: Product[] = [
 
     sizes: SIZES,
     active: true,
+    isPromo: false,
   },
 ];
