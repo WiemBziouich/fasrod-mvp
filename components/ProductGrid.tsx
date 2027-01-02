@@ -1,3 +1,4 @@
+
 "use client";
 
 import Link from "next/link";
@@ -14,20 +15,24 @@ export default function ProductGrid() {
   const [isLoadingProducts, setIsLoadingProducts] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [search, setSearch] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     let requestInFlight = false;
-    let refreshTimeout: number | undefined;
-    let retryDelay = 5000;
+    let refreshRequested = false;
 
     async function loadProducts() {
-      if (requestInFlight) return;
+      if (requestInFlight) {
+        refreshRequested = true;
+        return;
+      }
+
       requestInFlight = true;
+
       try {
         const response = await fetch("/api/products", {
           cache: "no-store",
-          headers: { "Cache-Control": "no-cache" },
         });
 
         if (!response.ok) {
@@ -39,42 +44,50 @@ export default function ProductGrid() {
         if (!Array.isArray(nextProducts)) {
           throw new Error("Réponse API des produits invalide.");
         }
+
         if (!cancelled) {
           setLiveProducts(nextProducts);
           setLoadError(false);
         }
-        retryDelay = 5000;
       } catch (error) {
-        console.error("Actualisation du catalogue échouée :", error);
+        console.error("Chargement du catalogue échoué :", error);
+
         if (!cancelled) {
-          setLiveProducts([]);
           setLoadError(true);
         }
-        retryDelay = Math.min(retryDelay * 2, 60_000);
       } finally {
         requestInFlight = false;
+
         if (!cancelled) {
           setIsLoadingProducts(false);
-          refreshTimeout = window.setTimeout(loadProducts, retryDelay);
+
+          if (refreshRequested) {
+            refreshRequested = false;
+            void loadProducts();
+          }
         }
       }
     }
 
     const refresh = () => {
-      if (refreshTimeout !== undefined) {
-        window.clearTimeout(refreshTimeout);
-        refreshTimeout = undefined;
-      }
       void loadProducts();
     };
+
     const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible") {
+        refresh();
+      }
     };
 
+    // Initial request: once when the homepage loads.
     refresh();
+
+    // Refresh only when the visitor returns to the tab.
     document.addEventListener("visibilitychange", refreshWhenVisible);
 
+    // Keep the existing admin-to-shop update mechanism.
     let channel: BroadcastChannel | null = null;
+
     if ("BroadcastChannel" in window) {
       channel = new BroadcastChannel("fasrod-products");
       channel.onmessage = refresh;
@@ -82,13 +95,13 @@ export default function ProductGrid() {
 
     return () => {
       cancelled = true;
-      if (refreshTimeout !== undefined) {
-        window.clearTimeout(refreshTimeout);
-      }
-      document.removeEventListener("visibilitychange", refreshWhenVisible);
+      document.removeEventListener(
+        "visibilitychange",
+        refreshWhenVisible
+      );
       channel?.close();
     };
-  }, []);
+  }, [refreshKey]);
 
   const filteredProducts = useMemo(() => {
     const value = search.trim().toLowerCase();
@@ -109,17 +122,11 @@ export default function ProductGrid() {
 
   return (
     <main className="wrap">
-
       <section className="catalog-header">
-
         <div>
-          <p className="eyebrow">
-            FASROD
-          </p>
+          <p className="eyebrow">FASROD</p>
 
-          <h1>
-            {t("all")}
-          </h1>
+          <h1>{t("all")}</h1>
 
           <p className="muted catalog-count">
             {isLoadingProducts
@@ -129,7 +136,6 @@ export default function ProductGrid() {
         </div>
 
         <div className="search-box">
-
           <svg
             width="20"
             height="20"
@@ -163,31 +169,37 @@ export default function ProductGrid() {
               ×
             </button>
           )}
-
         </div>
-
       </section>
 
       {isLoadingProducts ? (
         <p className="muted">Chargement des articles...</p>
       ) : loadError ? (
-        <p className="muted" role="alert">
-          Impossible de charger les articles. La connexion sera réessayée automatiquement.
-        </p>
+        <div className="empty-search" role="alert">
+          <h2>Impossible de charger les articles.</h2>
+          <p className="muted">
+            Vérifiez votre connexion puis réessayez.
+          </p>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              setIsLoadingProducts(true);
+              setRefreshKey((key) => key + 1);
+            }}
+          >
+            Réessayer
+          </button>
+        </div>
       ) : filteredProducts.length > 0 ? (
-
         <div className="grid">
-
           {filteredProducts.map((p) => (
-
             <Link
               key={p.id}
               href={`/produit/${p.id}`}
               className="card"
             >
-
               <div className="card-image">
-
                 {p.isPromo && (
                   <span className="promo-badge">PROMO</span>
                 )}
@@ -198,66 +210,40 @@ export default function ProductGrid() {
                   fill
                   sizes="(max-width: 760px) 50vw, 260px"
                 />
-
               </div>
 
               <div className="info">
-
                 <span className="muted category">
                   {p.category}
                 </span>
 
-                <b className="product-name">
-                  {p.name}
-                </b>
+                <b className="product-name">{p.name}</b>
 
                 <div className="product-bottom">
-
-                  <span>
-                    {p.price} DT
-                  </span>
-
-                  <span className="arrow">
-                    →
-                  </span>
-
+                  <span>{p.price} DT</span>
+                  <span className="arrow">→</span>
                 </div>
-
               </div>
-
             </Link>
-
           ))}
-
         </div>
-
       ) : (
-
         <div className="empty-search">
+          <div className="empty-icon">🔎</div>
 
-          <div className="empty-icon">
-            🔎
-          </div>
+          <h2>{t("noResults")}</h2>
 
-          <h2>
-            {t("noResults")}
-          </h2>
-
-          <p className="muted">
-            {t("noResultsText")}
-          </p>
+          <p className="muted">{t("noResultsText")}</p>
 
           <button
+            type="button"
             className="btn"
             onClick={() => setSearch("")}
           >
             {t("showAll")}
           </button>
-
         </div>
-
       )}
-
     </main>
   );
 }
