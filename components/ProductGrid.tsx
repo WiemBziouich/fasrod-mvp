@@ -122,6 +122,36 @@ export default function ProductGrid() {
 
   return (
     <main className="wrap">
+      <section
+        className="drop-announcement"
+        aria-labelledby="drop-announcement-title"
+        dir="ltr"
+      >
+        <div className="drop-announcement-copy">
+          <p className="drop-announcement-label">BIENTÔT DISPONIBLE</p>
+          <Image
+            src="/images/drop-10-janvier.jpeg"
+            alt="Deux blousons en présentation"
+            width={1344}
+            height={756}
+            sizes="(max-width: 760px) calc(100vw - 80px), 480px"
+            className="drop-announcement-image"
+            priority
+          />
+          <h2 id="drop-announcement-title">DROP 10 JANVIER</h2>
+          <p className="drop-announcement-description">
+            Une nouvelle sélection arrive bientôt.
+          </p>
+        </div>
+        <div className="drop-announcement-date">
+          <span aria-hidden="true">10</span>
+          <time dateTime="2027-01-10">JANVIER 2027</time>
+        </div>
+        <span className="drop-announcement-watermark" aria-hidden="true">
+          10
+        </span>
+      </section>
+
       <section className="catalog-header">
         <div>
           <p className="eyebrow">FASROD</p>
