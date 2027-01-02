@@ -5,6 +5,7 @@ export function decideCustomerReview(options: {
   openParcel?: boolean;
   recentReturn?: boolean;
   flaggedPhone?: boolean;
+  highValue?: boolean;
 }): {
   reasons: string[];
   reason: string;

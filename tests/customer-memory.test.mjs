@@ -44,6 +44,7 @@ test("customer risk rules B, C and D each trigger review", () => {
   assert.equal(decideCustomerReview({ openParcel: true }).reason, "open_parcel");
   assert.equal(decideCustomerReview({ recentReturn: true }).reason, "previous_return");
   assert.equal(decideCustomerReview({ flaggedPhone: true }).reason, "flagged_phone");
+  assert.equal(decideCustomerReview({ highValue: true }).reason, "high_value");
 });
 
 test("review reasons accumulate in configured priority order", () => {

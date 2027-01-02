@@ -18,9 +18,13 @@ Production : `npm run build && npm start` sur un VPS (le dossier `data/` doit ê
   `prix` = articles × quantité + 8 DT, pré-rempli : l'employé le vérifie avant l'import Navex.
 - `/admin/commandes` : un panier identique, une commande du même téléphone dans l'heure,
   un téléphone signalé, un retour récent ou un colis ouvert/place d'export récent peuvent
-  déclencher la revue. Les raisons cumulées sont affichées dans cet ordre : panier identique,
+  déclencher la revue. Un total de 300 DT ou plus est également placé en revue manuelle.
+  Les modifications du téléphone, du panier ou du montant remettent la commande en revue,
+  sans conserver une référence de doublon devenue obsolète. Les raisons cumulées sont
+  affichées dans cet ordre : panier identique,
   téléphone récent, téléphone signalé, retour récent, colis ouvert (un export récent contribue
-  à cette dernière raison). Une décision admin est conservée dans `order_review_history`.
+  à cette dernière raison), puis valeur élevée. Une décision admin est conservée dans
+  `order_review_history`.
   L'admin peut aussi rattacher
   une commande non exportée comme doublon d'une autre, la restaurer ou modifier ses coordonnées
   et articles. Une commande en revue peut être refusée; elle reste dans l'historique et n'est

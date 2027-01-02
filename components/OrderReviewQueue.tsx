@@ -28,6 +28,7 @@ type PendingOrder = {
   name: string;
   phone: string;
   phone2: string;
+  total: number;
   duplicate_of: number | null;
   review_reason: string;
   review_details: Record<string, string>;
@@ -83,6 +84,8 @@ const reviewReasonLabels: Record<string, string> = {
   open_parcel: "Colis Navex encore ouvert",
   previous_return: "Retour Navex récent",
   flagged_phone: "Numéro signalé à risque",
+  high_value: "Commande de valeur élevée (300 DT ou plus)",
+  order_edited: "Commande modifiée — nouvelle vérification requise",
 };
 
 function getReviewReasons(order: PendingOrder) {
@@ -226,6 +229,9 @@ export default function OrderReviewQueue({
                 {order.phone2 && order.phone2 !== order.phone
                   ? ` / ${order.phone2}`
                   : ""}
+              </p>
+              <p style={{ margin: "6px 0 0", fontSize: 13, fontWeight: 700 }}>
+                Total : {order.total} DT
               </p>
               <p style={{ margin: "6px 0 0", fontSize: 13 }}>
                 Téléphone correspondant : {order.phoneMatch ? "oui" : "non"} ·

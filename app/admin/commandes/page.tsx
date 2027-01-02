@@ -116,7 +116,7 @@ export default async function AdminOrdersPage() {
     db.execute("SELECT * FROM orders ORDER BY id DESC"),
 
     db.execute(`
-      SELECT id, created_at, name, phone, phone2, duplicate_of,
+      SELECT id, created_at, name, phone, phone2, total, duplicate_of,
         ${reviewReasonColumn}, ${reviewDecisionColumn}
       FROM orders
       WHERE duplicate_status = 'pending_review'
@@ -226,6 +226,7 @@ export default async function AdminOrdersPage() {
       name: String(value.name ?? ""),
       phone: String(value.phone ?? ""),
       phone2: String(value.phone2 ?? ""),
+      total: Number(value.total ?? 0),
       duplicate_of: value.duplicate_of == null ? null : Number(value.duplicate_of),
       review_reason: String(value.review_reason ?? ""),
     };
