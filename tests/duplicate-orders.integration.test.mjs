@@ -216,6 +216,23 @@ test(
           JSON.stringify(["M", "L"]),
         ],
       });
+      for (const [id, price] of [
+        ["synthetic-under-threshold", 291.999],
+        ["synthetic-at-threshold", 292],
+      ]) {
+        await db.execute({
+          sql: `INSERT INTO products
+            (id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active)
+            VALUES (?, ?, 'Test', ?, '', '', '[]', ?, ?, 1)`,
+          args: [
+            id,
+            id,
+            price,
+            JSON.stringify([{ name: "Black", hex: "#000000" }]),
+            JSON.stringify(["M"]),
+          ],
+        });
+      }
       await db.execute({
         sql: `INSERT INTO products
           (id, name, category, price, desc_fr, desc_ar, images, colors, sizes, active)
@@ -505,6 +522,48 @@ test(
         size: "L",
         qty: 1,
       };
+      const underThresholdItem = {
+        productId: "synthetic-under-threshold",
+        color: "Black",
+        size: "M",
+        qty: 1,
+      };
+      const atThresholdItem = {
+        productId: "synthetic-at-threshold",
+        color: "Black",
+        size: "M",
+        qty: 1,
+      };
+
+      const belowHighValue = await postOrder("25000101", [underThresholdItem]);
+      assert.equal(belowHighValue.response.status, 200);
+      assert.equal(belowHighValue.body.total, 299.999);
+      assert.deepEqual(
+        Object.values(
+          (
+            await db.execute({
+              sql: "SELECT duplicate_status, review_reason FROM orders WHERE id = ?",
+              args: [belowHighValue.body.id],
+            })
+          ).rows[0]
+        ),
+        ["normal", ""]
+      );
+
+      const highValueOrder = await postOrder("25000102", [atThresholdItem]);
+      assert.equal(highValueOrder.response.status, 200);
+      assert.equal(highValueOrder.body.total, 300);
+      assert.deepEqual(
+        Object.values(
+          (
+            await db.execute({
+              sql: "SELECT duplicate_status, review_reason FROM orders WHERE id = ?",
+              args: [highValueOrder.body.id],
+            })
+          ).rows[0]
+        ),
+        ["pending_review", "high_value"]
+      );
 
       const first = await postOrder("+216 20-000-001", [shirt]);
       assert.equal(first.response.status, 200);
@@ -886,6 +945,7 @@ test(
       assert.match(adminHtml, /Panier identique :/);
       assert.match(adminHtml, /Refuser la commande/);
       assert.match(adminHtml, /Différences entre les paniers/);
+      assert.match(adminHtml, /Commande de valeur élevée \(300 DT ou plus\)/);
       t.diagnostic("Authenticated review queue and access controls passed.");
 
       const keepPending = await fetchTest(`${baseUrl}/api/admin/orders/review`, {
@@ -1096,8 +1156,18 @@ test(
       });
       assert.deepEqual(
         Object.values(editedOrder.rows[0]),
-        ["Synthetic edited buyer", "synthetic-pants", 1, 40, 8, 48, "normal"]
+        ["Synthetic edited buyer", "synthetic-pants", 1, 40, 8, 48, "pending_review"]
       );
+      const editedReviewState = await db.execute({
+        sql: `SELECT duplicate_status, duplicate_of, review_reason
+              FROM orders WHERE id = ?`,
+        args: [differentPhone.body.id],
+      });
+      assert.deepEqual(Object.values(editedReviewState.rows[0]), [
+        "pending_review",
+        null,
+        "order_edited",
+      ]);
       const editedItem = await db.execute({
         sql: "SELECT product_id, size, unit_price, line_total FROM order_items WHERE order_id = ?",
         args: [differentPhone.body.id],
@@ -1113,6 +1183,88 @@ test(
       assert.equal(editLog.rows.length, 1);
       assert.equal(JSON.parse(editLog.rows[0].before_json).items[0].product_id, "synthetic-shirt");
       assert.equal(JSON.parse(editLog.rows[0].after_json).total, 48);
+
+      const resolveEditedOrder = await fetchTest(
+        `${baseUrl}/api/admin/orders/review`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: adminAuthorization,
+          },
+          body: JSON.stringify({
+            orderId: differentPhone.body.id,
+            status: "confirmed_new",
+          }),
+        }
+      );
+      assert.equal(resolveEditedOrder.status, 200);
+
+      const elevateEditedOrder = await fetchTest(
+        `${baseUrl}/api/admin/orders/${belowHighValue.body.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: adminAuthorization,
+          },
+          body: JSON.stringify({
+            name: "Synthetic edited buyer",
+            address: "Updated synthetic address",
+            city: "ARIANA VILLE",
+            governorate: "Ariana",
+            phone: "25000101",
+            phone2: "25000101",
+            items: [atThresholdItem],
+          }),
+        }
+      );
+      assert.equal(elevateEditedOrder.status, 200);
+      assert.deepEqual(
+        Object.values(
+          (
+            await db.execute({
+              sql: `SELECT total, duplicate_status, duplicate_of, review_reason
+                    FROM orders WHERE id = ?`,
+              args: [belowHighValue.body.id],
+            })
+          ).rows[0]
+        ),
+        [300, "pending_review", null, "order_edited, high_value"]
+      );
+
+      const editPendingHighValue = await fetchTest(
+        `${baseUrl}/api/admin/orders/${highValueOrder.body.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: adminAuthorization,
+          },
+          body: JSON.stringify({
+            name: "Synthetic edited buyer",
+            address: "Updated synthetic address",
+            city: "ARIANA VILLE",
+            governorate: "Ariana",
+            phone: "25000103",
+            phone2: "25000103",
+            items: [shirt],
+          }),
+        }
+      );
+      assert.equal(editPendingHighValue.status, 200);
+      assert.deepEqual(
+        Object.values(
+          (
+            await db.execute({
+              sql: `SELECT total, duplicate_status, duplicate_of, review_reason
+                    FROM orders WHERE id = ?`,
+              args: [highValueOrder.body.id],
+            })
+          ).rows[0]
+        ),
+        [38, "pending_review", null, "order_edited"]
+      );
 
       const invalidSizeEdit = await fetchTest(
         `${baseUrl}/api/admin/orders/${differentPhone.body.id}`,
@@ -1168,7 +1320,7 @@ test(
       });
       assert.deepEqual(
         Object.values(markedHistory.rows[0]),
-        ["normal", "confirmed_duplicate", first.body.id, "admin"]
+        ["confirmed_new", "confirmed_duplicate", first.body.id, "admin"]
       );
 
       const cycleSource = await db.execute({

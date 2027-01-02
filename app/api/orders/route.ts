@@ -11,7 +11,10 @@ import { consumeRateLimit } from "@/lib/rate-limit";
 import { validateOrderInput } from "@/lib/order-input";
 import { formatOrderDesignation } from "@/lib/order-designation.mjs";
 import { getCustomerHistory } from "@/lib/customer-history";
-import { EXPORTED_ORDER_REVIEW_DAYS } from "@/lib/risk-config";
+import {
+  EXPORTED_ORDER_REVIEW_DAYS,
+  HIGH_VALUE_ORDER_THRESHOLD_DINARS,
+} from "@/lib/risk-config";
 import { decideCustomerReview } from "@/lib/customer-risk.mjs";
 import { createOrderColumnCache } from "@/lib/review-reason-column.mjs";
 
@@ -215,6 +218,7 @@ export async function POST(req: NextRequest) {
         openParcel: customerHistory.openParcelCount > 0,
         recentReturn: customerHistory.recentReturns.length > 0,
         flaggedPhone: customerHistory.flaggedPhones.length > 0,
+        highValue: total >= HIGH_VALUE_ORDER_THRESHOLD_DINARS,
       });
       const reviewReason = decision.reason;
       const duplicateStatus = decision.duplicateStatus;

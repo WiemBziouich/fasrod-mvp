@@ -1,11 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
 import db from "@/lib/db";
 import { DELIVERY_FEE } from "@/lib/data";
+import {
+  basketsMatch,
+  normalizeTunisiaPhone,
+} from "@/lib/duplicate-orders.mjs";
 import { validateOrderInput } from "@/lib/order-input";
 import { formatOrderDesignation } from "@/lib/order-designation.mjs";
+import { HIGH_VALUE_ORDER_THRESHOLD_DINARS } from "@/lib/risk-config";
+import { createOrderColumnCache } from "@/lib/review-reason-column.mjs";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const hasOrderColumn = createOrderColumnCache(async () => {
+  const columns = await db.execute("PRAGMA table_info(orders)");
+  return columns.rows.map((column) => String(column.name));
+});
 
 type RouteContext = { params: Promise<{ id: string }> };
 
@@ -50,6 +61,7 @@ export async function PUT(req: NextRequest, context: RouteContext) {
 
   let tx: Awaited<ReturnType<typeof db.transaction>> | null = null;
   try {
+    const supportsReviewReason = await hasOrderColumn("review_reason");
     tx = await db.transaction("write");
     const currentResult = await tx.execute({
       sql: "SELECT * FROM orders WHERE id = ?",
@@ -99,6 +111,7 @@ export async function PUT(req: NextRequest, context: RouteContext) {
       duplicate_status: status,
       duplicate_of:
         current.duplicate_of == null ? null : Number(current.duplicate_of),
+      review_reason: String(current.review_reason ?? ""),
       items: oldItemsResult.rows.map((item) => ({
         product_id: String(item.product_id),
         product_name: String(item.product_name ?? ""),
@@ -109,6 +122,36 @@ export async function PUT(req: NextRequest, context: RouteContext) {
         line_total: Number(item.line_total),
       })),
     };
+    const phoneChanged =
+      normalizeTunisiaPhone(String(current.phone ?? "")) !== phone ||
+      normalizeTunisiaPhone(String(current.phone2 ?? "")) !== phone2;
+    const basketChanged = !basketsMatch(
+      before.items,
+      items.map((item) => ({
+        product_id: item.productId,
+        color: item.color,
+        size: item.size,
+        qty: item.qty,
+      }))
+    );
+    const totalChanged = before.total !== total;
+    const highValue = total >= HIGH_VALUE_ORDER_THRESHOLD_DINARS;
+    const requiresReview =
+      phoneChanged ||
+      basketChanged ||
+      totalChanged ||
+      (highValue && status === "normal");
+    const nextStatus = requiresReview ? "pending_review" : status;
+    const nextDuplicateOf =
+      phoneChanged || basketChanged ? null : before.duplicate_of;
+    const reviewReason = requiresReview
+      ? [
+          ...(phoneChanged || basketChanged || totalChanged
+            ? ["order_edited"]
+            : []),
+          ...(highValue ? ["high_value"] : []),
+        ].join(", ")
+      : String(current.review_reason ?? "");
     const after = {
       name,
       address,
@@ -122,9 +165,9 @@ export async function PUT(req: NextRequest, context: RouteContext) {
       item_price: subtotal,
       delivery_fee: DELIVERY_FEE,
       total,
-      duplicate_status: status,
-      duplicate_of:
-        current.duplicate_of == null ? null : Number(current.duplicate_of),
+      duplicate_status: nextStatus,
+      duplicate_of: nextDuplicateOf,
+      review_reason: reviewReason,
       items: items.map((item) => ({
         product_id: item.productId,
         product_name: item.productName,
@@ -141,7 +184,9 @@ export async function PUT(req: NextRequest, context: RouteContext) {
         UPDATE orders
         SET name = ?, address = ?, city = ?, governorate = ?, phone = ?,
             phone2 = ?, product_id = ?, designation = ?, qty = ?,
-            item_price = ?, delivery_fee = ?, total = ?
+            item_price = ?, delivery_fee = ?, total = ?,
+            duplicate_status = ?, duplicate_of = ?
+            ${supportsReviewReason ? ", review_reason = ?" : ""}
         WHERE id = ? AND exported_at IS NULL AND export_batch_id IS NULL
           AND duplicate_status IN ('normal', 'confirmed_new', 'pending_review')
       `,
@@ -158,6 +203,9 @@ export async function PUT(req: NextRequest, context: RouteContext) {
         subtotal,
         DELIVERY_FEE,
         total,
+        nextStatus,
+        nextDuplicateOf,
+        ...(supportsReviewReason ? [reviewReason] : []),
         orderId,
       ],
     });
