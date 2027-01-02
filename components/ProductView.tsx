@@ -32,8 +32,17 @@ export default function ProductView({
 
   useEffect(() => {
     let cancelled = false;
+    let requestInFlight = false;
+    let refreshRequested = false;
 
     async function refreshProducts() {
+      if (requestInFlight) {
+        refreshRequested = true;
+        return;
+      }
+
+      requestInFlight = true;
+
       try {
         const response = await fetch("/api/products", {
           cache: "no-store",
@@ -45,7 +54,11 @@ export default function ProductView({
 
         const items: Product[] = await response.json();
 
-        if (!cancelled && Array.isArray(items)) {
+        if (!Array.isArray(items)) {
+          throw new Error("Réponse API des produits invalide.");
+        }
+
+        if (!cancelled) {
           setLiveProducts(items);
 
           const latest = items.find((item) => item.id === p.id);
@@ -59,13 +72,44 @@ export default function ProductView({
           "Actualisation des produits échouée :",
           error
         );
+      } finally {
+        requestInFlight = false;
+
+        if (!cancelled && refreshRequested) {
+          refreshRequested = false;
+          void refreshProducts();
+        }
       }
     }
 
-    void refreshProducts();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") {
+        void refreshProducts();
+      }
+    };
+
+    // No initial API request: the server already supplied the data.
+    document.addEventListener(
+      "visibilitychange",
+      refreshWhenVisible
+    );
+
+    let channel: BroadcastChannel | null = null;
+
+    if ("BroadcastChannel" in window) {
+      channel = new BroadcastChannel("fasrod-products");
+      channel.onmessage = () => {
+        void refreshProducts();
+      };
+    }
 
     return () => {
       cancelled = true;
+      document.removeEventListener(
+        "visibilitychange",
+        refreshWhenVisible
+      );
+      channel?.close();
     };
   }, [p.id]);
 
@@ -143,6 +187,7 @@ export default function ProductView({
             {currentProduct.isPromo && (
               <span className="promo-badge">PROMO</span>
             )}
+
             {galleryImages.length > 0 && (
               <Image
                 className="main"
@@ -193,7 +238,6 @@ export default function ProductView({
 
         {/* INFORMATIONS PRODUIT */}
         <div className="product-info">
-          {/* Nom et prix */}
           <div className="mobile-product-heading">
             <span className="muted product-category">
               {currentProduct.category}
@@ -207,7 +251,6 @@ export default function ProductView({
               {currentProduct.price} DT
             </p>
 
-            {/* Description visible sur desktop */}
             <p className="muted product-description desktop-description">
               {currentProduct.desc[lang]}
             </p>
@@ -399,6 +442,7 @@ export default function ProductView({
                   {product.isPromo && (
                     <span className="promo-badge">PROMO</span>
                   )}
+
                   {product.images?.[0] && (
                     <Image
                       src={product.images[0]}
